@@ -208,7 +208,6 @@ def parse_age_hours(raw_date: str, now_utc: datetime) -> tuple[float | None, str
         age_hrs = max(0.0, (now_utc - dt).total_seconds() / 3600.0)
         return (age_hrs, format_age_label(age_hrs))
 
-    # Date-only strings (e.g. Ashby GraphQL "2026-12-13") anchor to end-of-day UTC
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
         dt = datetime.fromisoformat(f"{text}T23:59:59+00:00")
         if now_utc <= dt:
@@ -608,7 +607,7 @@ def mark_jobs_seen(jobs: list[Job], db_path: str = "seen_jobs.db") -> None:
         )
 
 
-# --- TERMINAL & HTML EMAIL RENDERERS ---
+# --- TERMINAL & COLLAPSIBLE HTML EMAIL RENDERERS ---
 
 def build_plain_digest(jobs: list[Job], loc_priority: list[str]) -> str:
     grouped = defaultdict(list)
@@ -712,6 +711,88 @@ def _cover_letter_paragraphs_html(text: str) -> str:
     return "".join(blocks)
 
 
+def _ai_insights_collapsible_html(j: Job) -> str:
+    """Renders AI resume fit, skill pills, and cover letter inside a collapsed <details> drawer."""
+    has_ai = bool(j.match_summary or j.matching_skills or j.missing_skills or j.cover_letter)
+    if not has_ai:
+        return ""
+
+    fit_block = ""
+    if j.match_summary:
+        fit_block = (
+            f"<div style='padding:10px 14px; background-color:#eff6ff; "
+            f"border-left:3px solid #2563eb; border-radius:0 6px 6px 0; "
+            f"font-size:13px; line-height:1.55; color:#1e3a8a;'>"
+            f"<b>Resume Fit:</b> {html.escape(j.match_summary)}</div>"
+        )
+
+    skills_block = ""
+    if j.matching_skills or j.missing_skills:
+        rows = []
+        if j.matching_skills:
+            rows.append(
+                f"<div style='margin-bottom:4px;'>"
+                f"<span style='font-size:11px; font-weight:700; color:#475569; "
+                f"text-transform:uppercase; margin-right:6px;'>Matched:</span>"
+                f"{_skill_pills_html(j.matching_skills, 'match')}</div>"
+            )
+        if j.missing_skills:
+            rows.append(
+                f"<div>"
+                f"<span style='font-size:11px; font-weight:700; color:#475569; "
+                f"text-transform:uppercase; margin-right:6px;'>Gaps:</span>"
+                f"{_skill_pills_html(j.missing_skills, 'gap')}</div>"
+            )
+        skills_block = f"<div style='margin-top:12px;'>{''.join(rows)}</div>"
+
+    cover_letter_block = ""
+    if j.cover_letter:
+        cover_letter_block = (
+            f"<table width='100%' cellpadding='0' cellspacing='0' border='0' "
+            f"style='margin-top:14px; background-color:#ffffff; border:1px solid #cbd5e1; "
+            f"border-radius:8px; border-collapse:separate;'>"
+            f"<tr><td style='padding:8px 14px; background-color:#f1f5f9; "
+            f"border-bottom:1px solid #e2e8f0; border-radius:7px 7px 0 0;'>"
+            f"<table width='100%' cellpadding='0' cellspacing='0' border='0'><tr>"
+            f"<td style='font-size:11px; font-weight:700; text-transform:uppercase; "
+            f"letter-spacing:0.6px; color:#1e293b;'>Tailored Cover Letter</td>"
+            f"<td align='right' style='font-size:11px; color:#64748b;'>Ready to copy &amp; paste</td>"
+            f"</tr></table></td></tr>"
+            f"<tr><td style='padding:12px 14px;'>"
+            f"{_cover_letter_paragraphs_html(j.cover_letter)}"
+            f"</td></tr></table>"
+        )
+
+    matched_count = len(j.matching_skills)
+    subtitle_bits = []
+    if matched_count:
+        subtitle_bits.append(f"{matched_count} matched skills")
+    if j.cover_letter:
+        subtitle_bits.append("Cover letter")
+    subtitle_text = " &bull; ".join(subtitle_bits) if subtitle_bits else "Fit &amp; cover letter"
+
+    return (
+        f"<details style='margin-top:14px; background-color:#f8fafc; border:1px solid #e2e8f0; "
+        f"border-radius:8px;'>"
+        f"<summary style='list-style:none; cursor:pointer; padding:9px 14px; "
+        f"font-size:12px; font-weight:700; color:#1e40af; user-select:none;'>"
+        f"<table width='100%' cellpadding='0' cellspacing='0' border='0'><tr>"
+        f"<td valign='middle'>"
+        f"<span class='chevron-closed' style='display:inline-block; width:14px; color:#2563eb;'>&#9656;</span>"
+        f"<span class='chevron-open' style='display:none; width:14px; color:#2563eb;'>&#9662;</span>"
+        f"AI Insights &amp; Tailored Cover Letter"
+        f"</td>"
+        f"<td align='right' valign='middle' style='font-size:11px; font-weight:500; color:#64748b;'>"
+        f"{subtitle_text}</td>"
+        f"</tr></table>"
+        f"</summary>"
+        f"<div style='padding:12px 14px 14px 14px; border-top:1px solid #e2e8f0;'>"
+        f"{fit_block}{skills_block}{cover_letter_block}"
+        f"</div>"
+        f"</details>"
+    )
+
+
 def build_html_digest(jobs: list[Job], loc_priority: list[str]) -> str:
     grouped = defaultdict(list)
     for job in jobs:
@@ -732,6 +813,15 @@ def build_html_digest(jobs: list[Job], loc_priority: list[str]) -> str:
         sorted_jobs = sorted(company_jobs, key=lambda j: job_sort_key(j, loc_priority))
         tier = sorted_jobs[0].tier
         role_word = "role" if len(sorted_jobs) == 1 else "roles"
+
+        comp_scores = [j.match_score for j in sorted_jobs if j.match_score is not None]
+        comp_top_badge = ""
+        if comp_scores:
+            comp_top_badge = (
+                f"<span style='display:inline-block; background-color:#eff6ff; color:#1d4ed8; "
+                f"border:1px solid #bfdbfe; padding:2px 8px; border-radius:999px; "
+                f"font-size:11px; font-weight:700; margin-right:8px;'>Top {max(comp_scores)}%</span>"
+            )
 
         cards: list[str] = []
         for j in sorted_jobs:
@@ -759,51 +849,7 @@ def build_html_digest(jobs: list[Job], loc_priority: list[str]) -> str:
                 f"</td>"
             )
 
-            fit_block = ""
-            if j.match_summary:
-                fit_block = (
-                    f"<div style='margin-top:14px; padding:10px 14px; background-color:#eff6ff; "
-                    f"border-left:3px solid #2563eb; border-radius:0 6px 6px 0; "
-                    f"font-size:13px; line-height:1.55; color:#1e3a8a;'>"
-                    f"<b>Resume Fit:</b> {html.escape(j.match_summary)}</div>"
-                )
-
-            skills_block = ""
-            if j.matching_skills or j.missing_skills:
-                rows = []
-                if j.matching_skills:
-                    rows.append(
-                        f"<div style='margin-bottom:4px;'>"
-                        f"<span style='font-size:11px; font-weight:700; color:#475569; "
-                        f"text-transform:uppercase; margin-right:6px;'>Matched:</span>"
-                        f"{_skill_pills_html(j.matching_skills, 'match')}</div>"
-                    )
-                if j.missing_skills:
-                    rows.append(
-                        f"<div>"
-                        f"<span style='font-size:11px; font-weight:700; color:#475569; "
-                        f"text-transform:uppercase; margin-right:6px;'>Gaps:</span>"
-                        f"{_skill_pills_html(j.missing_skills, 'gap')}</div>"
-                    )
-                skills_block = f"<div style='margin-top:12px;'>{''.join(rows)}</div>"
-
-            cover_letter_block = ""
-            if j.cover_letter:
-                cover_letter_block = (
-                    f"<table width='100%' cellpadding='0' cellspacing='0' border='0' "
-                    f"style='margin-top:14px; background-color:#f8fafc; border:1px solid #cbd5e1; "
-                    f"border-radius:8px; border-collapse:separate;'>"
-                    f"<tr><td style='padding:9px 16px; background-color:#f1f5f9; "
-                    f"border-bottom:1px solid #e2e8f0; border-radius:7px 7px 0 0;'>"
-                    f"<table width='100%' cellpadding='0' cellspacing='0' border='0'><tr>"
-                    f"<td style='font-size:11px; font-weight:700; text-transform:uppercase; "
-                    f"letter-spacing:0.6px; color:#1e293b;'>Tailored Cover Letter</td>"
-                    f"<td align='right' style='font-size:11px; color:#64748b;'>Ready to copy &amp; paste</td>"
-                    f"</tr></table></td></tr>"
-                    f"<tr><td style='padding:14px 16px;'>"
-                    f"{_cover_letter_paragraphs_html(j.cover_letter)}"
-                    f"</td></tr></table>"
-                )
+            ai_drawer = _ai_insights_collapsible_html(j)
 
             footer_strip = (
                 f"<div style='margin-top:12px; padding-top:10px; border-top:1px dashed #e2e8f0; "
@@ -815,32 +861,45 @@ def build_html_digest(jobs: list[Job], loc_priority: list[str]) -> str:
             cards.append(
                 f"<table width='100%' cellpadding='0' cellspacing='0' border='0' "
                 f"style='background-color:#ffffff; border:1px solid #e2e8f0; border-radius:10px; "
-                f"margin-bottom:16px; border-collapse:separate;'>"
-                f"<tr><td style='padding:18px 20px;'>"
+                f"margin-bottom:14px; border-collapse:separate;'>"
+                f"<tr><td style='padding:16px 18px;'>"
                 f"<table width='100%' cellpadding='0' cellspacing='0' border='0'><tr>"
                 f"<td valign='top'>"
-                f"<a href='{safe_url}' target='_blank' style='font-size:17px; font-weight:700; "
+                f"<a href='{safe_url}' target='_blank' style='font-size:16px; font-weight:700; "
                 f"color:#0f172a; text-decoration:none; line-height:1.35;'>{safe_title}</a>"
                 f"<div style='margin-top:5px; font-size:13px; color:#64748b; line-height:1.4;'>"
                 f"{meta_line}</div>"
                 f"</td>"
                 f"{right_cell}"
                 f"</tr></table>"
-                f"{fit_block}{skills_block}{cover_letter_block}{footer_strip}"
+                f"{ai_drawer}{footer_strip}"
                 f"</td></tr></table>"
             )
 
         company_sections.append(
-            f"<div style='margin-top:26px;'>"
-            f"<table width='100%' cellpadding='0' cellspacing='0' border='0' "
-            f"style='margin-bottom:12px; border-bottom:2px solid #e2e8f0; padding-bottom:6px;'><tr>"
-            f"<td valign='middle'>{_tier_pill_html(tier)}"
-            f"<span style='font-size:18px; font-weight:700; color:#0f172a; vertical-align:middle;'>"
-            f"{html.escape(company)}</span></td>"
+            f"<details open style='margin-top:22px; background-color:#f8fafc; "
+            f"border:1px solid #cbd5e1; border-radius:12px;'>"
+            f"<summary style='list-style:none; cursor:pointer; padding:12px 16px; "
+            f"background-color:#ffffff; border-radius:11px; user-select:none;'>"
+            f"<table width='100%' cellpadding='0' cellspacing='0' border='0'><tr>"
+            f"<td valign='middle'>"
+            f"<span class='chevron-open' style='display:inline-block; width:16px; font-size:14px; "
+            f"color:#475569; vertical-align:middle;'>&#9662;</span>"
+            f"<span class='chevron-closed' style='display:none; width:16px; font-size:14px; "
+            f"color:#475569; vertical-align:middle;'>&#9656;</span>"
+            f"{_tier_pill_html(tier)}"
+            f"<span style='font-size:17px; font-weight:700; color:#0f172a; vertical-align:middle;'>"
+            f"{html.escape(company)}</span>"
+            f"</td>"
             f"<td align='right' valign='middle' style='font-size:12px; font-weight:600; color:#64748b;'>"
-            f"{len(sorted_jobs)} {role_word}</td>"
+            f"{comp_top_badge}{len(sorted_jobs)} {role_word}"
+            f"</td>"
             f"</tr></table>"
-            f"{''.join(cards)}</div>"
+            f"</summary>"
+            f"<div style='padding:14px 14px 2px 14px; border-top:1px solid #e2e8f0;'>"
+            f"{''.join(cards)}"
+            f"</div>"
+            f"</details>"
         )
 
     return f"""<!DOCTYPE html>
@@ -849,6 +908,14 @@ def build_html_digest(jobs: list[Job], loc_priority: list[str]) -> str:
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Daily SWE-2 Job Digest</title>
+<style>
+  details > summary {{ list-style: none; cursor: pointer; }}
+  details > summary::-webkit-details-marker {{ display: none; }}
+  details[open] > summary .chevron-closed {{ display: none !important; }}
+  details[open] > summary .chevron-open {{ display: inline-block !important; }}
+  details:not([open]) > summary .chevron-open {{ display: none !important; }}
+  details:not([open]) > summary .chevron-closed {{ display: inline-block !important; }}
+</style>
 </head>
 <body style="margin:0; padding:0; background-color:#f1f5f9; font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif; color:#0f172a;">
   <table width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#f1f5f9; padding:24px 12px;">
