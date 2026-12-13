@@ -285,7 +285,6 @@ def enrich_job_description(
 # --- GEMINI RESUME MATCHER & COVER LETTER GENERATOR ---
 
 def resolve_gemini_models(api_key: str, debug: bool = False) -> list[str]:
-    """Queries available Flash models for this API key so new keys never fail on restricted model IDs."""
     preferred = [
         "gemini-3.8-flash",
         "gemini-3.6-flash",
@@ -351,7 +350,7 @@ TASKS:
 2. Write a crisp 1-2 sentence match_summary explaining why they are a strong or weak fit.
 3. List up to 6 key matching_skills found in both the resume and JD.
 4. List up to 4 missing_skills or potential gaps mentioned in the JD.
-5. Write a tailored, authentic, high-impact cover_letter (150-190 words, 3 short paragraphs) addressed to the {job.company} Hiring Team. Reference only real experience, systems, and metrics from the candidate's resume—never invent skills or projects."""
+5. Write a tailored, authentic, high-impact cover_letter (150-190 words, 3 short paragraphs separated by blank lines) addressed to the {job.company} Hiring Team. Reference only real experience, systems, and metrics from the candidate's resume—never invent skills or projects."""
 
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
@@ -395,7 +394,7 @@ TASKS:
                 last_error = f"404 Not Found for model '{model}'"
                 if model in candidate_models:
                     candidate_models.remove(model)
-                break  # Try next model in candidate_models
+                break
             if resp.status_code == 429 and attempt == 0:
                 if debug:
                     print(f"[DEBUG] [{job.company}] 429 rate limit on {model}; sleeping 8s and retrying...")
@@ -414,7 +413,7 @@ TASKS:
             job.matching_skills = parsed.get("matching_skills", [])
             job.missing_skills = parsed.get("missing_skills", [])
             job.cover_letter = parsed.get("cover_letter", "").strip()
-            time.sleep(1.5)  # Gentle pacing for free-tier RPM
+            time.sleep(1.5)
             return
 
     raise RuntimeError(last_error)
@@ -509,9 +508,9 @@ def get_unseen_jobs(
         return new_jobs
 
 
-# --- OUTPUT HANDLERS ---
+# --- TERMINAL & HTML EMAIL RENDERERS ---
 
-def print_digest(jobs: list[Job], loc_priority: list[str]) -> None:
+def build_plain_digest(jobs: list[Job], loc_priority: list[str]) -> str:
     grouped = defaultdict(list)
     for job in jobs:
         grouped[job.company].append(job)
@@ -521,38 +520,295 @@ def print_digest(jobs: list[Job], loc_priority: list[str]) -> None:
         key=lambda item: company_group_sort_key(item[1], loc_priority),
     )
 
-    print(f"\n=== {len(jobs)} New Job Postings ===\n")
+    lines = [f"=== {len(jobs)} New Job Postings ===", ""]
     for company, company_jobs in ordered_groups:
         sorted_jobs = sorted(company_jobs, key=lambda j: job_sort_key(j, loc_priority))
         tier = sorted_jobs[0].tier
         tier_label = f"[Tier {tier}] " if tier != 999 else ""
-        print(f"{tier_label}{company} ({len(sorted_jobs)})")
+        lines.append(f"{tier_label}{company} ({len(sorted_jobs)})")
         for j in sorted_jobs:
             team_tag = f" [{j.team}]" if j.team else ""
             age_tag = f" • {j.age_label}" if j.age_label else ""
             score_tag = f" [Match: {j.match_score}/100]" if j.match_score is not None else ""
-            print(f"  - {j.title}{team_tag} | {j.location} ({j.workplace_type}){age_tag}{score_tag}")
-            print(f"    {j.url}")
+            lines.append(f"  - {j.title}{team_tag} | {j.location} ({j.workplace_type}){age_tag}{score_tag}")
+            lines.append(f"    {j.url}")
             if j.match_summary:
-                print(f"    Fit: {j.match_summary}")
+                lines.append(f"    Fit: {j.match_summary}")
             if j.matching_skills:
-                print(f"    Matched: {', '.join(j.matching_skills)}")
+                lines.append(f"    Matched: {', '.join(j.matching_skills)}")
             if j.missing_skills:
-                print(f"    Gaps: {', '.join(j.missing_skills)}")
+                lines.append(f"    Gaps: {', '.join(j.missing_skills)}")
             if j.cover_letter:
                 indented_cl = "\n".join(f"      {line}" for line in j.cover_letter.splitlines())
-                print(f"    Cover Letter:\n{indented_cl}")
-        print()
+                lines.append(f"    Cover Letter:\n{indented_cl}")
+        lines.append("")
+    return "\n".join(lines)
 
 
-def _score_badge_html(score: int | None) -> str:
+def print_digest(jobs: list[Job], loc_priority: list[str]) -> None:
+    print("\n" + build_plain_digest(jobs, loc_priority))
+
+
+def _score_pill_html(score: int | None) -> str:
     if score is None:
         return ""
-    bg = "#16a34a" if score >= 80 else ("#d97706" if score >= 65 else "#6b7280")
+    if score >= 80:
+        bg, fg, border = "#dcfce7", "#166534", "#86efac"
+    elif score >= 65:
+        bg, fg, border = "#fef3c7", "#92400e", "#fcd34d"
+    else:
+        bg, fg, border = "#f1f5f9", "#475569", "#cbd5e1"
     return (
-        f"<span style='background:{bg}; color:#fff; padding:2px 8px; border-radius:12px; "
-        f"font-size:12px; font-weight:bold; margin-left:8px;'>{score}% Match</span>"
+        f"<span style='display:inline-block; background-color:{bg}; color:{fg}; "
+        f"border:1px solid {border}; padding:4px 10px; border-radius:999px; "
+        f"font-size:12px; font-weight:700; letter-spacing:0.2px;'>{score}% Match</span>"
     )
+
+
+def _tier_pill_html(tier: int) -> str:
+    if tier == 999:
+        return ""
+    if tier == 1:
+        bg, fg = "#dbeafe", "#1e40af"
+    elif tier <= 3:
+        bg, fg = "#e0e7ff", "#3730a3"
+    else:
+        bg, fg = "#f1f5f9", "#334155"
+    return (
+        f"<span style='display:inline-block; background-color:{bg}; color:{fg}; "
+        f"padding:2px 8px; border-radius:4px; font-size:11px; font-weight:700; "
+        f"text-transform:uppercase; letter-spacing:0.5px; vertical-align:middle; "
+        f"margin-right:8px;'>Tier {tier}</span>"
+    )
+
+
+def _skill_pills_html(skills: list[str], kind: str) -> str:
+    if not skills:
+        return ""
+    if kind == "match":
+        bg, fg, border = "#ecfdf5", "#065f46", "#a7f3d0"
+    else:
+        bg, fg, border = "#fffbeb", "#92400e", "#fde68a"
+    pills = []
+    for s in skills:
+        pills.append(
+            f"<span style='display:inline-block; background-color:{bg}; color:{fg}; "
+            f"border:1px solid {border}; padding:2px 8px; border-radius:4px; "
+            f"font-size:11px; font-weight:600; margin:2px 4px 2px 0;'>{html.escape(s)}</span>"
+        )
+    return "".join(pills)
+
+
+def _cover_letter_paragraphs_html(text: str) -> str:
+    paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text.strip()) if p.strip()]
+    if not paragraphs:
+        return ""
+    blocks = []
+    for idx, para in enumerate(paragraphs):
+        margin = "0" if idx == len(paragraphs) - 1 else "0 0 12px 0"
+        safe_para = html.escape(para).replace("\n", "<br>")
+        blocks.append(
+            f"<p style='margin:{margin}; font-size:14px; line-height:1.65; color:#1e293b;'>"
+            f"{safe_para}</p>"
+        )
+    return "".join(blocks)
+
+
+def build_html_digest(jobs: list[Job], loc_priority: list[str]) -> str:
+    grouped = defaultdict(list)
+    for job in jobs:
+        grouped[job.company].append(job)
+
+    ordered_groups = sorted(
+        grouped.items(),
+        key=lambda item: company_group_sort_key(item[1], loc_priority),
+    )
+
+    date_str = datetime.now().strftime("%b %d, %Y")
+    scored_vals = [j.match_score for j in jobs if j.match_score is not None]
+    top_score_str = f"{max(scored_vals)}%" if scored_vals else "N/A"
+    tier1_count = sum(1 for j in jobs if j.tier == 1)
+
+    company_sections: list[str] = []
+    for company, company_jobs in ordered_groups:
+        sorted_jobs = sorted(company_jobs, key=lambda j: job_sort_key(j, loc_priority))
+        tier = sorted_jobs[0].tier
+        role_word = "role" if len(sorted_jobs) == 1 else "roles"
+
+        cards: list[str] = []
+        for j in sorted_jobs:
+            meta_parts = [html.escape(j.location or "Location Unspecified")]
+            if j.workplace_type and j.workplace_type != "Unspecified":
+                meta_parts.append(html.escape(j.workplace_type))
+            if j.team:
+                meta_parts.append(html.escape(j.team))
+            if j.age_label:
+                meta_parts.append(f"<b>{html.escape(j.age_label)}</b>")
+            meta_line = " &nbsp;&bull;&nbsp; ".join(meta_parts)
+
+            safe_url = html.escape(j.url)
+            safe_title = html.escape(j.title)
+
+            # Right column: Score Pill + Prominent Apply Button
+            score_html = _score_pill_html(j.match_score)
+            score_block = f"<div style='margin-bottom:8px;'>{score_html}</div>" if score_html else ""
+            right_cell = (
+                f"<td align='right' valign='top' width='150' style='padding-left:12px;'>"
+                f"{score_block}"
+                f"<a href='{safe_url}' target='_blank' style='display:inline-block; "
+                f"background-color:#2563eb; color:#ffffff; font-size:13px; font-weight:600; "
+                f"text-decoration:none; padding:8px 14px; border-radius:6px; "
+                f"white-space:nowrap;'>Apply Now &rarr;</a>"
+                f"</td>"
+            )
+
+            # Fit Summary Callout
+            fit_block = ""
+            if j.match_summary:
+                fit_block = (
+                    f"<div style='margin-top:14px; padding:10px 14px; background-color:#eff6ff; "
+                    f"border-left:3px solid #2563eb; border-radius:0 6px 6px 0; "
+                    f"font-size:13px; line-height:1.55; color:#1e3a8a;'>"
+                    f"<b>Resume Fit:</b> {html.escape(j.match_summary)}</div>"
+                )
+
+            # Skills Matrix
+            skills_block = ""
+            if j.matching_skills or j.missing_skills:
+                rows = []
+                if j.matching_skills:
+                    rows.append(
+                        f"<div style='margin-bottom:4px;'>"
+                        f"<span style='font-size:11px; font-weight:700; color:#475569; "
+                        f"text-transform:uppercase; margin-right:6px;'>Matched:</span>"
+                        f"{_skill_pills_html(j.matching_skills, 'match')}</div>"
+                    )
+                if j.missing_skills:
+                    rows.append(
+                        f"<div>"
+                        f"<span style='font-size:11px; font-weight:700; color:#475569; "
+                        f"text-transform:uppercase; margin-right:6px;'>Gaps:</span>"
+                        f"{_skill_pills_html(j.missing_skills, 'gap')}</div>"
+                    )
+                skills_block = f"<div style='margin-top:12px;'>{''.join(rows)}</div>"
+
+            # Stationery Cover Letter Card
+            cover_letter_block = ""
+            if j.cover_letter:
+                cover_letter_block = (
+                    f"<table width='100%' cellpadding='0' cellspacing='0' border='0' "
+                    f"style='margin-top:14px; background-color:#f8fafc; border:1px solid #cbd5e1; "
+                    f"border-radius:8px; border-collapse:separate;'>"
+                    f"<tr><td style='padding:9px 16px; background-color:#f1f5f9; "
+                    f"border-bottom:1px solid #e2e8f0; border-radius:7px 7px 0 0;'>"
+                    f"<table width='100%' cellpadding='0' cellspacing='0' border='0'><tr>"
+                    f"<td style='font-size:11px; font-weight:700; text-transform:uppercase; "
+                    f"letter-spacing:0.6px; color:#1e293b;'>Tailored Cover Letter</td>"
+                    f"<td align='right' style='font-size:11px; color:#64748b;'>Ready to copy &amp; paste</td>"
+                    f"</tr></table></td></tr>"
+                    f"<tr><td style='padding:14px 16px;'>"
+                    f"{_cover_letter_paragraphs_html(j.cover_letter)}"
+                    f"</td></tr></table>"
+                )
+
+            # Direct URL Footer Strip
+            footer_strip = (
+                f"<div style='margin-top:12px; padding-top:10px; border-top:1px dashed #e2e8f0; "
+                f"font-size:11px; color:#64748b; word-break:break-all;'>"
+                f"Direct link: <a href='{safe_url}' target='_blank' "
+                f"style='color:#2563eb; text-decoration:underline;'>{safe_url}</a></div>"
+            )
+
+            cards.append(
+                f"<table width='100%' cellpadding='0' cellspacing='0' border='0' "
+                f"style='background-color:#ffffff; border:1px solid #e2e8f0; border-radius:10px; "
+                f"margin-bottom:16px; border-collapse:separate;'>"
+                f"<tr><td style='padding:18px 20px;'>"
+                f"<table width='100%' cellpadding='0' cellspacing='0' border='0'><tr>"
+                f"<td valign='top'>"
+                f"<a href='{safe_url}' target='_blank' style='font-size:17px; font-weight:700; "
+                f"color:#0f172a; text-decoration:none; line-height:1.35;'>{safe_title}</a>"
+                f"<div style='margin-top:5px; font-size:13px; color:#64748b; line-height:1.4;'>"
+                f"{meta_line}</div>"
+                f"</td>"
+                f"{right_cell}"
+                f"</tr></table>"
+                f"{fit_block}{skills_block}{cover_letter_block}{footer_strip}"
+                f"</td></tr></table>"
+            )
+
+        company_sections.append(
+            f"<div style='margin-top:26px;'>"
+            f"<table width='100%' cellpadding='0' cellspacing='0' border='0' "
+            f"style='margin-bottom:12px; border-bottom:2px solid #e2e8f0; padding-bottom:6px;'><tr>"
+            f"<td valign='middle'>{_tier_pill_html(tier)}"
+            f"<span style='font-size:18px; font-weight:700; color:#0f172a; vertical-align:middle;'>"
+            f"{html.escape(company)}</span></td>"
+            f"<td align='right' valign='middle' style='font-size:12px; font-weight:600; color:#64748b;'>"
+            f"{len(sorted_jobs)} {role_word}</td>"
+            f"</tr></table>"
+            f"{''.join(cards)}</div>"
+        )
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Daily SWE-2 Job Digest</title>
+</head>
+<body style="margin:0; padding:0; background-color:#f1f5f9; font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif; color:#0f172a;">
+  <table width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#f1f5f9; padding:24px 12px;">
+    <tr>
+      <td align="center">
+        <table width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:680px;">
+          <!-- Top Banner -->
+          <tr>
+            <td style="background-color:#0f172a; border-radius:12px; padding:24px 26px; color:#ffffff;">
+              <div style="font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:1px; color:#93c5fd;">
+                Automated Career Pipeline &bull; {html.escape(date_str)}
+              </div>
+              <h1 style="margin:6px 0 14px 0; font-size:22px; font-weight:700; color:#ffffff; line-height:1.3;">
+                {len(jobs)} New SWE-2 Opportunities Found
+              </h1>
+              <table width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#1e293b; border-radius:8px;">
+                <tr>
+                  <td width="33%" style="padding:10px 14px; border-right:1px solid #334155;">
+                    <div style="font-size:11px; color:#94a3b8; text-transform:uppercase;">New Matches</div>
+                    <div style="font-size:16px; font-weight:700; color:#ffffff; margin-top:2px;">{len(jobs)}</div>
+                  </td>
+                  <td width="33%" style="padding:10px 14px; border-right:1px solid #334155;">
+                    <div style="font-size:11px; color:#94a3b8; text-transform:uppercase;">Top Fit Score</div>
+                    <div style="font-size:16px; font-weight:700; color:#4ade80; margin-top:2px;">{top_score_str}</div>
+                  </td>
+                  <td width="34%" style="padding:10px 14px;">
+                    <div style="font-size:11px; color:#94a3b8; text-transform:uppercase;">Tier 1 Roles</div>
+                    <div style="font-size:16px; font-weight:700; color:#60a5fa; margin-top:2px;">{tier1_count}</div>
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+
+          <!-- Company Groups -->
+          <tr>
+            <td>
+              {''.join(company_sections)}
+            </td>
+          </tr>
+
+          <!-- Footer -->
+          <tr>
+            <td align="center" style="padding:20px 10px 8px 10px; font-size:12px; color:#94a3b8;">
+              Ranked by Company Tier &rarr; Resume Fit Score &rarr; Location Preference
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>"""
 
 
 def send_email_digest(
@@ -562,74 +818,15 @@ def send_email_digest(
     app_password: str,
     loc_priority: list[str],
 ) -> None:
-    grouped = defaultdict(list)
-    for job in jobs:
-        grouped[job.company].append(job)
-
-    ordered_groups = sorted(
-        grouped.items(),
-        key=lambda item: company_group_sort_key(item[1], loc_priority),
-    )
-
-    sections = []
-    for company, company_jobs in ordered_groups:
-        sorted_jobs = sorted(company_jobs, key=lambda j: job_sort_key(j, loc_priority))
-        tier = sorted_jobs[0].tier
-        tier_label = f"[Tier {tier}] " if tier != 999 else ""
-
-        cards = []
-        for j in sorted_jobs:
-            age_html = f" &bull; <i>{html.escape(j.age_label)}</i>" if j.age_label else ""
-            fit_html = (
-                f"<div style='margin-top:6px; color:#1f2937; font-size:14px;'>"
-                f"<b>Fit:</b> {html.escape(j.match_summary)}</div>"
-                if j.match_summary
-                else ""
-            )
-            skills_html = ""
-            if j.matching_skills or j.missing_skills:
-                matched_str = html.escape(", ".join(j.matching_skills)) if j.matching_skills else "None"
-                missing_str = html.escape(", ".join(j.missing_skills)) if j.missing_skills else "None"
-                skills_html = (
-                    f"<div style='margin-top:4px; font-size:13px; color:#4b5563;'>"
-                    f"<b>Matched:</b> {matched_str} &nbsp;|&nbsp; <b>Gaps:</b> {missing_str}</div>"
-                )
-            cl_html = (
-                f"<div style='margin-top:10px;'>"
-                f"<div style='font-size:12px; font-weight:bold; text-transform:uppercase; "
-                f"letter-spacing:0.4px; color:#2563eb; margin-bottom:4px;'>Tailored Cover Letter</div>"
-                f"<div style='padding:10px 14px; background:#f8fafc; border-left:3px solid #2563eb; "
-                f"font-size:13px; line-height:1.5; white-space:pre-wrap; color:#111827;'>"
-                f"{html.escape(j.cover_letter)}</div></div>"
-                if j.cover_letter
-                else ""
-            )
-
-            cards.append(
-                f"<div style='border:1px solid #e5e7eb; border-radius:8px; padding:12px 14px; margin-bottom:12px;'>"
-                f"<div style='font-size:16px;'>"
-                f"<a href='{html.escape(j.url)}' style='color:#1d4ed8; text-decoration:none;'>"
-                f"<b>{html.escape(j.title)}</b></a>{_score_badge_html(j.match_score)}</div>"
-                f"<div style='font-size:13px; color:#6b7280; margin-top:2px;'>"
-                f"{html.escape(j.location)} ({html.escape(j.workplace_type)}){age_html}</div>"
-                f"{fit_html}{skills_html}{cl_html}</div>"
-            )
-
-        sections.append(
-            f"<h3 style='margin-top:22px; margin-bottom:10px; border-bottom:1px solid #d1d5db; padding-bottom:4px;'>"
-            f"{html.escape(tier_label + company)} ({len(sorted_jobs)})</h3>{''.join(cards)}"
-        )
-
-    html_body = (
-        f"<div style='font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif; max-width:720px;'>"
-        f"<h2>{len(jobs)} New Job Postings Today</h2>{''.join(sections)}</div>"
-    )
+    plain_body = build_plain_digest(jobs, loc_priority)
+    html_body = build_html_digest(jobs, loc_priority)
 
     msg = MIMEMultipart("alternative")
-    msg["Subject"] = f"Daily Job Digest: {len(jobs)} new roles"
+    msg["Subject"] = f"Daily SWE-2 Digest: {len(jobs)} new roles"
     msg["From"] = sender
     msg["To"] = recipient
-    msg.attach(MIMEText(html_body, "html"))
+    msg.attach(MIMEText(plain_body, "plain", "utf-8"))
+    msg.attach(MIMEText(html_body, "html", "utf-8"))
 
     with smtplib.SMTP_SSL("smtp.gmail.com", 465) as smtp:
         smtp.login(sender, app_password)
@@ -647,6 +844,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--hours", type=float, help="Override max_age_hours")
     parser.add_argument("--min-score", type=int, help="Minimum AI match score (0-100) to include")
     parser.add_argument("--skip-ai", action="store_true", help="Skip Gemini scoring & cover letters")
+    parser.add_argument(
+        "--save-html",
+        default="",
+        help="Optional path to save rendered HTML digest locally for browser preview",
+    )
     parser.add_argument(
         "-a", "--all", "--no-exclude",
         dest="ignore_excludes",
@@ -738,6 +940,12 @@ if __name__ == "__main__":
                     f"[DEBUG] [{company}] Dropped '{job.title}' "
                     f"(score {job.match_score} < min_match_score {min_score})"
                 )
+
+    if args.save_html and final_matches:
+        Path(args.save_html).write_text(
+            build_html_digest(final_matches, loc_priority), encoding="utf-8"
+        )
+        print(f"Saved HTML preview to {args.save_html}")
 
     if not final_matches:
         if args.mode == "print":
