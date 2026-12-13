@@ -5,6 +5,7 @@ import os
 import re
 import smtplib
 import sqlite3
+import time
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -19,9 +20,7 @@ DEFAULT_HEADERS = {
     "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     "Accept": "application/json",
 }
-GEMINI_ENDPOINT = (
-    "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
-)
+GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 
 
 @dataclass
@@ -49,7 +48,6 @@ class Job:
 # --- JSON PATH, HTML & TEMPLATE HELPERS ---
 
 def render_template(node: Any, context: dict[str, Any]) -> Any:
-    """Safely substitutes {key} placeholders without breaking GraphQL or JSON braces."""
     if isinstance(node, str):
         for k, v in context.items():
             node = node.replace(f"{{{k}}}", str(v))
@@ -62,7 +60,6 @@ def render_template(node: Any, context: dict[str, Any]) -> Any:
 
 
 def get_by_path(obj: Any, path: str) -> Any:
-    """Resolves dot paths (e.g. 'location.name') and array projections ('items[].name')."""
     if not path or path == "$":
         return obj
 
@@ -120,7 +117,6 @@ def extract_field(item: dict[str, Any], spec: Any, lookups: dict[str, dict[str, 
 
 
 def clean_html_text(raw: str) -> str:
-    """Unescapes HTML entities (e.g. Greenhouse) and strips tags to readable plain text."""
     if not raw:
         return ""
     text = html.unescape(raw)
@@ -262,7 +258,6 @@ def enrich_job_description(
     fetcher: dict[str, Any],
     debug: bool = False,
 ) -> None:
-    """Fetches full JD for ATS providers that omit descriptions from list endpoints."""
     if job.description or "detail_fetcher" not in fetcher:
         return
 
@@ -289,10 +284,52 @@ def enrich_job_description(
 
 # --- GEMINI RESUME MATCHER & COVER LETTER GENERATOR ---
 
+def resolve_gemini_models(api_key: str, debug: bool = False) -> list[str]:
+    """Queries available Flash models for this API key so new keys never fail on restricted model IDs."""
+    preferred = [
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3-flash-preview",
+        "gemini-2.5-flash",
+        "gemini-2.0-flash",
+    ]
+    try:
+        resp = requests.get(
+            f"{GEMINI_BASE_URL}/models",
+            headers={"x-goog-api-key": api_key},
+            timeout=15,
+        )
+        if resp.ok:
+            available = []
+            for m in resp.json().get("models", []):
+                methods = m.get("supportedGenerationMethods", [])
+                name = m.get("name", "").removeprefix("models/")
+                if (
+                    "generateContent" in methods
+                    and "flash" in name
+                    and not any(x in name for x in ("live", "audio", "image", "tts"))
+                ):
+                    available.append(name)
+            if available:
+                ordered = [m for m in preferred if m in available]
+                for m in sorted(available, reverse=True):
+                    if m not in ordered:
+                        ordered.append(m)
+                if debug:
+                    print(f"[DEBUG] Discovered Gemini Flash models: {ordered[:5]}")
+                return ordered
+    except Exception as exc:
+        if debug:
+            print(f"[DEBUG] Gemini model list lookup failed ({exc}); using fallback list.")
+    return preferred
+
+
 def evaluate_job_with_gemini(
     job: Job,
     resume_text: str,
     api_key: str,
+    candidate_models: list[str],
     debug: bool = False,
 ) -> None:
     jd_snippet = (job.description or "No detailed job description provided.")[:12000]
@@ -310,7 +347,7 @@ Job Description:
 {jd_snippet}
 
 TASKS:
-1. Score the candidate's fit from 0 to 100 based on tech stack overlap, backend/distributed systems/cloud/AI relevance, and years of experience (~2-3 YoE).
+1. Score the candidate's fit from 0 to 100 based on tech stack overlap, backend/distributed systems/cloud/AI relevance, and years of experience (~2.9 YoE).
 2. Write a crisp 1-2 sentence match_summary explaining why they are a strong or weak fit.
 3. List up to 6 key matching_skills found in both the resume and JD.
 4. List up to 4 missing_skills or potential gaps mentioned in the JD.
@@ -341,24 +378,46 @@ TASKS:
         },
     }
 
-    if debug:
-        print(f"[DEBUG] [{job.company}] Scoring '{job.title}' with Gemini...")
+    last_error = "No candidate Gemini models available"
+    for model in list(candidate_models):
+        url = f"{GEMINI_BASE_URL}/models/{model}:generateContent"
+        if debug:
+            print(f"[DEBUG] [{job.company}] Scoring '{job.title}' via {model}...")
 
-    resp = requests.post(
-        GEMINI_ENDPOINT,
-        headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
-        json=payload,
-        timeout=30,
-    )
-    resp.raise_for_status()
-    raw_text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-    parsed = json.loads(raw_text)
+        for attempt in range(2):
+            resp = requests.post(
+                url,
+                headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+                json=payload,
+                timeout=35,
+            )
+            if resp.status_code == 404:
+                last_error = f"404 Not Found for model '{model}'"
+                if model in candidate_models:
+                    candidate_models.remove(model)
+                break  # Try next model in candidate_models
+            if resp.status_code == 429 and attempt == 0:
+                if debug:
+                    print(f"[DEBUG] [{job.company}] 429 rate limit on {model}; sleeping 8s and retrying...")
+                time.sleep(8)
+                continue
+            if not resp.ok:
+                last_error = f"HTTP {resp.status_code} ({model}): {resp.text[:300]}"
+                break
 
-    job.match_score = max(0, min(100, int(parsed.get("match_score", 0))))
-    job.match_summary = parsed.get("match_summary", "").strip()
-    job.matching_skills = parsed.get("matching_skills", [])
-    job.missing_skills = parsed.get("missing_skills", [])
-    job.cover_letter = parsed.get("cover_letter", "").strip()
+            parts = resp.json()["candidates"][0]["content"]["parts"]
+            text_parts = [p["text"] for p in parts if "text" in p and not p.get("thought")]
+            parsed = json.loads(text_parts[-1])
+
+            job.match_score = max(0, min(100, int(parsed.get("match_score", 0))))
+            job.match_summary = parsed.get("match_summary", "").strip()
+            job.matching_skills = parsed.get("matching_skills", [])
+            job.missing_skills = parsed.get("missing_skills", [])
+            job.cover_letter = parsed.get("cover_letter", "").strip()
+            time.sleep(1.5)  # Gentle pacing for free-tier RPM
+            return
+
+    raise RuntimeError(last_error)
 
 
 # --- FILTERING, RANKING & DEDUPLICATION ---
@@ -536,13 +595,12 @@ def send_email_digest(
                     f"<b>Matched:</b> {matched_str} &nbsp;|&nbsp; <b>Gaps:</b> {missing_str}</div>"
                 )
             cl_html = (
-                f"<details style='margin-top:8px;' open>"
-                f"<summary style='cursor:pointer; font-size:13px; font-weight:bold; color:#2563eb;'>"
-                f"Tailored Cover Letter</summary>"
-                f"<div style='margin-top:6px; padding:10px 14px; background:#f8fafc; "
-                f"border-left:3px solid #2563eb; font-size:13px; line-height:1.5; "
-                f"white-space:pre-wrap; color:#111827;'>{html.escape(j.cover_letter)}</div>"
-                f"</details>"
+                f"<div style='margin-top:10px;'>"
+                f"<div style='font-size:12px; font-weight:bold; text-transform:uppercase; "
+                f"letter-spacing:0.4px; color:#2563eb; margin-bottom:4px;'>Tailored Cover Letter</div>"
+                f"<div style='padding:10px 14px; background:#f8fafc; border-left:3px solid #2563eb; "
+                f"font-size:13px; line-height:1.5; white-space:pre-wrap; color:#111827;'>"
+                f"{html.escape(j.cover_letter)}</div></div>"
                 if j.cover_letter
                 else ""
             )
@@ -618,11 +676,12 @@ if __name__ == "__main__":
         if resume_path.exists():
             resume_text = resume_path.read_text(encoding="utf-8").strip()
         else:
-            print(f"[WARN] Resume file '{args.resume}' not found; skipping AI scoring.")
+            print(f"[WARN] Resume file '{args.resume}' not found in {Path.cwd()}; skipping AI scoring.")
         if not gemini_key:
-            print("[WARN] GEMINI_API_KEY not set; skipping AI scoring.")
+            print("[WARN] GEMINI_API_KEY env var is empty/missing; skipping AI scoring.")
 
     use_ai = bool(resume_text and gemini_key and not args.skip_ai)
+    candidate_models = resolve_gemini_models(gemini_key, debug=args.debug) if use_ai else []
 
     final_matches: list[Job] = []
     for idx, target in enumerate(config["targets"]):
@@ -668,7 +727,7 @@ if __name__ == "__main__":
             if use_ai:
                 enrich_job_description(target, job, fetchers[ats], debug=args.debug)
                 try:
-                    evaluate_job_with_gemini(job, resume_text, gemini_key, debug=args.debug)
+                    evaluate_job_with_gemini(job, resume_text, gemini_key, candidate_models, debug=args.debug)
                 except Exception as exc:
                     print(f"[WARN] Gemini evaluation failed for {company} - {job.title}: {exc}")
 
