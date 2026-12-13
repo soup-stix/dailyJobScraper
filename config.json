@@ -1,0 +1,389 @@
+{
+    "filters": {
+        "title_keywords": [
+            "swe-2",
+            "swe 2",
+            "swe ii",
+            "swe2",
+            "sde-2",
+            "sde 2",
+            "sde ii",
+            "sde2",
+            "software engineer ii",
+            "software engineer 2",
+            "software development engineer ii",
+            "software development engineer 2",
+            "software engineer",
+            "backend",
+            "back-end",
+            "distributed systems",
+            "platform engineer",
+            "cloud engineer",
+            "data engineer",
+            "data platform",
+            "infrastructure engineer",
+            "systems engineer",
+            "member of technical staff",
+            "mts",
+            "ai engineer",
+            "agentic"
+        ],
+        "exclude_title_keywords": [
+            "intern",
+            "internship",
+            "new grad",
+            "university grad",
+            "campus",
+            "senior",
+            "staff",
+            "principal",
+            "distinguished",
+            "fellow",
+            "director",
+            "vp",
+            "vice president",
+            "head of",
+            "manager",
+            "lead",
+            "architect",
+            "frontend",
+            "front-end",
+            "ui/ux",
+            "ios",
+            "android",
+            "mobile",
+            "qa",
+            "sdet",
+            "test engineer",
+            "support",
+            "sales",
+            "solutions engineer",
+            "customer"
+        ],
+        "location_keywords": [
+            "chennai",
+            "bengaluru",
+            "bangalore",
+            "remote",
+            "india"
+        ],
+        "exclude_location_keywords": [
+            "indiana",
+            "us only",
+            "united states",
+            "usa",
+            "canada",
+            "europe",
+            "emea",
+            "uk",
+            "united kingdom",
+            "latam"
+        ],
+        "location_priority": [
+            "chennai",
+            "bengaluru",
+            "bangalore",
+            "remote",
+            "india"
+        ]
+    },
+    "fetchers": {
+        "ashby": {
+            "method": "POST",
+            "url_template": "https://jobs.ashbyhq.com/api/non-user-graphql?op=ApiJobBoardWithTeams",
+            "body_template": {
+                "operationName": "ApiJobBoardWithTeams",
+                "variables": {
+                    "organizationHostedJobsPageName": "{slug}"
+                },
+                "query": "query ApiJobBoardWithTeams($organizationHostedJobsPageName: String!) { jobBoard: jobBoardWithTeams(organizationHostedJobsPageName: $organizationHostedJobsPageName) { teams { id name externalName } jobPostings { id title teamId locationName workplaceType secondaryLocations { locationName } } } }"
+            },
+            "items_path": "data.jobBoard.jobPostings",
+            "lookups": {
+                "teams": {
+                    "items_path": "data.jobBoard.teams",
+                    "key": "id",
+                    "value": [
+                        "externalName",
+                        "name"
+                    ]
+                }
+            },
+            "fields": {
+                "id": "id",
+                "title": "title",
+                "team": "@teams:teamId",
+                "location": [
+                    "locationName",
+                    "secondaryLocations[].locationName"
+                ],
+                "workplace_type": "workplaceType",
+                "url_template": "https://jobs.ashbyhq.com/{slug}/{id}"
+            }
+        },
+        "greenhouse": {
+            "method": "GET",
+            "url_template": "https://boards-api.greenhouse.io/v1/boards/{slug}/jobs",
+            "items_path": "jobs",
+            "fields": {
+                "id": "id",
+                "title": "title",
+                "location": "location.name",
+                "url_field": "absolute_url"
+            }
+        },
+        "smartrecruiters": {
+            "method": "GET",
+            "url_template": "https://api.smartrecruiters.com/v1/companies/{slug}/postings?limit=100",
+            "items_path": "content",
+            "fields": {
+                "id": "id",
+                "title": "name",
+                "team": "department.label",
+                "location": [
+                    "location.city",
+                    "location.country"
+                ],
+                "url_template": "https://jobs.smartrecruiters.com/{slug}/{id}"
+            }
+        },
+        "workday": {
+            "method": "POST",
+            "url_template": "https://{host}/wday/cxs/{tenant}/{site}/jobs",
+            "body_template": {
+                "appliedFacets": {},
+                "limit": 20,
+                "offset": 0,
+                "searchText": "Software Engineer"
+            },
+            "items_path": "jobPostings",
+            "fields": {
+                "id": "externalPath",
+                "title": "title",
+                "location": "locationsText",
+                "url_template": "https://{host}/en-US/{site}{id}"
+            }
+        }
+    },
+    "targets": [
+        {
+            "company": "Socure",
+            "tier": 1,
+            "ats": "ashby",
+            "slug": "socure"
+        },
+        {
+            "company": "Tekion",
+            "tier": 1,
+            "ats": "ashby",
+            "slug": "Tekion"
+        },
+        {
+            "company": "Uniphore",
+            "tier": 1,
+            "ats": "workday",
+            "slug": "uniphore",
+            "host": "uniphore.wd503.myworkdayjobs.com",
+            "tenant": "uniphore",
+            "site": "Uniphore"
+        },
+        {
+            "company": "Zuora",
+            "tier": 1,
+            "ats": "greenhouse",
+            "slug": "zuora"
+        },
+        {
+            "company": "Twilio",
+            "tier": 1,
+            "ats": "greenhouse",
+            "slug": "twilio"
+        },
+        {
+            "company": "Stripe",
+            "tier": 1,
+            "ats": "greenhouse",
+            "slug": "stripe"
+        },
+        {
+            "company": "TransUnion",
+            "tier": 1,
+            "ats": "workday",
+            "slug": "transunion",
+            "host": "transunion.wd5.myworkdayjobs.com",
+            "tenant": "transunion",
+            "site": "transunion"
+        },
+        {
+            "company": "Okta",
+            "tier": 2,
+            "ats": "greenhouse",
+            "slug": "okta"
+        },
+        {
+            "company": "Ping Identity",
+            "tier": 2,
+            "ats": "greenhouse",
+            "slug": "pingidentity"
+        },
+        {
+            "company": "Zscaler",
+            "tier": 2,
+            "ats": "greenhouse",
+            "slug": "zscaler"
+        },
+        {
+            "company": "Illumio",
+            "tier": 2,
+            "ats": "ashby",
+            "slug": "illumio"
+        },
+        {
+            "company": "CrowdStrike",
+            "tier": 2,
+            "ats": "workday",
+            "slug": "crowdstrike",
+            "host": "crowdstrike.wd5.myworkdayjobs.com",
+            "tenant": "crowdstrike",
+            "site": "crowdstrikecareers"
+        },
+        {
+            "company": "Harness",
+            "tier": 3,
+            "ats": "greenhouse",
+            "slug": "harnessinc"
+        },
+        {
+            "company": "Grafana Labs",
+            "tier": 3,
+            "ats": "greenhouse",
+            "slug": "grafanalabs"
+        },
+        {
+            "company": "Cribl",
+            "tier": 3,
+            "ats": "ashby",
+            "slug": "cribl"
+        },
+        {
+            "company": "Confluent",
+            "tier": 3,
+            "ats": "ashby",
+            "slug": "confluent"
+        },
+        {
+            "company": "Couchbase",
+            "tier": 3,
+            "ats": "greenhouse",
+            "slug": "couchbaseinc"
+        },
+        {
+            "company": "Commvault",
+            "tier": 3,
+            "ats": "greenhouse",
+            "slug": "commvault"
+        },
+        {
+            "company": "F5 Networks",
+            "tier": 3,
+            "ats": "workday",
+            "slug": "ffive",
+            "host": "ffive.wd5.myworkdayjobs.com",
+            "tenant": "ffive",
+            "site": "f5jobs"
+        },
+        {
+            "company": "Postman",
+            "tier": 4,
+            "ats": "workday",
+            "slug": "postman",
+            "host": "postman.wd108.myworkdayjobs.com",
+            "tenant": "postman",
+            "site": "careers"
+        },
+        {
+            "company": "Intuit",
+            "tier": 4,
+            "ats": "smartrecruiters",
+            "slug": "intuit2"
+        },
+        {
+            "company": "ServiceNow",
+            "tier": 4,
+            "ats": "smartrecruiters",
+            "slug": "ServiceNow"
+        },
+        {
+            "company": "Gainsight",
+            "tier": 4,
+            "ats": "ashby",
+            "slug": "gainsight"
+        },
+        {
+            "company": "Mindtickle",
+            "tier": 4,
+            "ats": "smartrecruiters",
+            "slug": "MindTickle"
+        },
+        {
+            "company": "BrowserStack",
+            "tier": 4,
+            "ats": "workday",
+            "slug": "browserstack",
+            "host": "browserstack.wd3.myworkdayjobs.com",
+            "tenant": "browserstack",
+            "site": "External"
+        },
+        {
+            "company": "Box",
+            "tier": 4,
+            "ats": "greenhouse",
+            "slug": "boxinc"
+        },
+        {
+            "company": "Walmart Global Tech",
+            "tier": 5,
+            "ats": "workday",
+            "slug": "walmart",
+            "host": "walmart.wd504.myworkdayjobs.com",
+            "tenant": "walmart",
+            "site": "WalmartExternal"
+        },
+        {
+            "company": "Target India",
+            "tier": 5,
+            "ats": "workday",
+            "slug": "target",
+            "host": "target.wd5.myworkdayjobs.com",
+            "tenant": "target",
+            "site": "targetcareers"
+        },
+        {
+            "company": "Expedia Group",
+            "tier": 5,
+            "ats": "workday",
+            "slug": "expedia",
+            "host": "expedia.wd108.myworkdayjobs.com",
+            "tenant": "expedia",
+            "site": "search"
+        },
+        {
+            "company": "Razorpay",
+            "tier": 6,
+            "ats": "greenhouse",
+            "slug": "razorpaysoftwareprivatelimited"
+        },
+        {
+            "company": "PhonePe",
+            "tier": 6,
+            "ats": "smartrecruiters",
+            "slug": "PHONEPELIMITED"
+        },
+        {
+            "company": "Swiggy",
+            "tier": 6,
+            "ats": "smartrecruiters",
+            "slug": "SWIGGY"
+        }
+    ]
+}

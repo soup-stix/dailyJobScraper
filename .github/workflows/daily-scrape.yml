@@ -1,0 +1,46 @@
+name: Daily Job Scraper
+
+on:
+  schedule:
+    # Runs daily at 03:30 UTC (9:00 AM IST)
+    - cron: '30 3 * * *'
+  workflow_dispatch: # Enables manual "Run workflow" button in GitHub UI
+
+permissions:
+  contents: write # Allows workflow to commit seen_jobs.db back to main
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run job scraper
+        env:
+          GMAIL_SENDER: ${{ secrets.GMAIL_SENDER }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          ALERT_TO_EMAIL: ${{ secrets.ALERT_TO_EMAIL }}
+        run: python scraper.py --mode email --debug
+
+      - name: Persist seen_jobs.db
+        run: |
+          if [ -f seen_jobs.db ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add seen_jobs.db
+            if ! git diff --staged --quiet; then
+              git commit -m "chore: update seen_jobs.db [skip ci]"
+              git push
+            fi
+          fi
