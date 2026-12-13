@@ -1,0 +1,87 @@
+Anand A
+
+Location: Chennai, India
+
+Email: anandarul47@gmail.com | Mobile: +91 9013257215
+
+
+
+SUMMARY
+
+Backend engineer specializing in high-scale distributed systems and microservice architectures in fintech. Designs, builds, and operates production platforms processing 30M+ daily events for banking clients including HDFC, ICICI, AXIS, and Kotak spanning cryptography services, data pipelines, compliance engines, and communication infrastructure. Track record of eliminating operational bottlenecks (50+ monthly tickets to near-zero) and resolving 97 P0 critical incidents across AWS and GCP environments.
+
+
+
+EXPERIENCE
+
+Senior Software Engineer (Previously Software Engineer) | Yubi
+
+Mar 2024 - Present | Chennai, India
+
+- Owned the Universal Cryptography Service from architecture through production—sole designer, developer, QA, and PM—delivering a multi-tenant encryption platform supporting 5+ algorithms (AES, PGP, RSA, Seclore SDK) with Temporal workflows, adopted across sister companies.
+
+- Scaled a CPaaS platform to handle 30M+ daily events by integrating 6 additional communication vendors (Kaleyra, Gupshup, Twilio, ACL, Tatatele, Netcore) with distributed and local caching and automatic fallback strategies that maintained uptime during provider outages.
+
+- Re-architected a latency-critical analytics service using DuckDB + Kubernetes PVC; built the full pipeline from Parquet streaming and S3 upload through retry logic, instrumentation, and load testing.
+
+- Designed a multi-tenant reporting module with asynchronous pipelines, advanced query optimization, and modular architecture, cutting query times by 40% and reducing manual reporting by 90%.
+
+- Built an agentic AI debugging assistant using Google ADK and MCP servers to automate root-cause analysis, reducing MTTD by 45% and MTTR by 35%; recognized with 2nd place in company-wide hackathon.
+
+- Designed the Compliance Enforcement API to prevent regulatory breaches in real time, validating communication policies grouped/per channel, product, LOB, and risk dimension before dispatch, with support for multi-level compliance, multiple timezones, and regions.
+
+- Modernized CI/CD pipelines by leading the Jenkins to GitHub Actions migration with QA gates, automated builds, and deployment workflows.
+
+- Collaborated with fellow engineers to build and launch a comprehensive internal monitoring solution from the ground up leveraging a time-series database.
+
+- Led sprint planning and delivery as Sprint Owner/Scrum Master for 5+ sprints; authored 13 Confluence technical documents spanning system architectures, deployment guides, and API contracts.
+
+- Awards: CEO's Award for Excellence, Bezos Award for Impact, 4x Team Player Extraordinaire, 3x Infinite Player.
+
+
+
+Application Developer Intern | TransUnion
+
+Jun 2023 - Aug 2023 | Chennai, India
+
+- Reduced feature delivery cycle time from 2 weeks to 3 days by building a schema-driven Angular library for dynamic Reactive Forms, eliminating 90% of form boilerplate across production applications.
+
+
+
+TECHNICAL SKILLS
+
+- Programming: Java, Python, C++, Go-Lang, TypeScript
+
+- AI & Frameworks: Claude Code, Devin, Spring Boot, Temporal, React, Flask, FastMCP, Angular, Google ADK
+
+- Infrastructure: AWS, GCP, Docker, Kubernetes, Kafka, Prometheus, Git
+
+- Databases: PostgreSQL, Redis, DuckDB, MongoDB, Pinot
+
+
+
+PROJECTS
+
+Containerized Distributed ML Training (TensorFlow, Python, boto3, Docker)
+
+- Designed a cloud-platform-independent distributed ML training framework enabling execution across multiple cloud providers with automated model distribution and orchestration using Python libraries to scale training across multiple compute instances.
+
+
+
+MetaReach (Angular, GoLang, MongoDB, OAuth, Docker)
+
+- Created a developer profile-sharing platform with GitHub OAuth integration; onboarded 50+ early users.
+
+
+
+piraBit (GoLang)
+
+- Built a BitTorrent Client CLI.
+
+
+
+EDUCATION
+
+Sri Sivasubramaniya Nadar College of Engineering | Chennai, India
+
+Bachelors - Information Technology (CGPA: 8.88) | 2020 - 2024

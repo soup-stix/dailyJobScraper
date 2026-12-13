@@ -6,7 +6,7 @@ import re
 import smtplib
 import sqlite3
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -14,16 +14,20 @@ from pathlib import Path
 from typing import Any
 import requests
 
-TIMEOUT = 15
+TIMEOUT = 20
 DEFAULT_HEADERS = {
     "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     "Accept": "application/json",
 }
+GEMINI_ENDPOINT = (
+    "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+)
 
 
 @dataclass
 class Job:
     uid: str
+    raw_id: str
     company: str
     tier: int
     company_order: int
@@ -34,9 +38,15 @@ class Job:
     url: str
     posted_at: str = ""
     age_label: str = ""
+    description: str = ""
+    match_score: int | None = None
+    match_summary: str = ""
+    matching_skills: list[str] = field(default_factory=list)
+    missing_skills: list[str] = field(default_factory=list)
+    cover_letter: str = ""
 
 
-# --- JSON PATH & TEMPLATE HELPERS ---
+# --- JSON PATH, HTML & TEMPLATE HELPERS ---
 
 def render_template(node: Any, context: dict[str, Any]) -> Any:
     """Safely substitutes {key} placeholders without breaking GraphQL or JSON braces."""
@@ -74,7 +84,6 @@ def get_by_path(obj: Any, path: str) -> Any:
 
 
 def build_lookups(raw_json: Any, lookup_specs: dict[str, Any]) -> dict[str, dict[str, str]]:
-    """Builds foreign-key lookup maps when an ATS normalizes entities separately."""
     lookups: dict[str, dict[str, str]] = {}
     for name, spec in lookup_specs.items():
         table: dict[str, str] = {}
@@ -98,7 +107,7 @@ def extract_field(item: dict[str, Any], spec: Any, lookups: dict[str, dict[str, 
             val = extract_field(item, sub, lookups)
             if val and val not in values:
                 values.append(val)
-        return ", ".join(values)
+        return "\n".join(values)
     if isinstance(spec, str) and spec.startswith("@"):
         lookup_name, key_path = spec[1:].split(":", 1)
         key = get_by_path(item, key_path)
@@ -110,20 +119,27 @@ def extract_field(item: dict[str, Any], spec: Any, lookups: dict[str, dict[str, 
     return str(val) if val is not None else ""
 
 
+def clean_html_text(raw: str) -> str:
+    """Unescapes HTML entities (e.g. Greenhouse) and strips tags to readable plain text."""
+    if not raw:
+        return ""
+    text = html.unescape(raw)
+    text = re.sub(r"<(br|p|div|li|h[1-6])[^>]*>", "\n", text, flags=re.IGNORECASE)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
 # --- DATE PARSING & AGE CALCULATION ---
 
 def parse_age_hours(raw_date: str, now_utc: datetime) -> tuple[float | None, str]:
-    """
-    Converts ISO-8601 timestamps, epoch timestamps, or Workday relative strings
-    into (age_in_hours, human_readable_label). Returns (None, '') if unavailable.
-    """
     if not raw_date:
         return (None, "")
 
     text = raw_date.strip()
     lower = text.lower()
 
-    # 1. Workday relative strings ("Posted Today", "Posted Yesterday", "Posted 3 Days Ago")
     if "today" in lower:
         return (0.0, "Today")
     if "yesterday" in lower:
@@ -137,7 +153,6 @@ def parse_age_hours(raw_date: str, now_utc: datetime) -> tuple[float | None, str
         days = int(day_match.group(1))
         return (float(days * 24), f"{days}d ago")
 
-    # 2. Unix epoch timestamps (seconds or milliseconds, e.g., Lever createdAt)
     if re.fullmatch(r"\d+(\.\d+)?", text):
         ts = float(text)
         if ts > 1e11:
@@ -146,7 +161,6 @@ def parse_age_hours(raw_date: str, now_utc: datetime) -> tuple[float | None, str
         age_hrs = max(0.0, (now_utc - dt).total_seconds() / 3600.0)
         return (age_hrs, format_age_label(age_hrs))
 
-    # 3. ISO-8601 timestamps (Ashby, Greenhouse, SmartRecruiters)
     try:
         iso_str = text.replace("Z", "+00:00")
         dt = datetime.fromisoformat(iso_str)
@@ -166,7 +180,7 @@ def format_age_label(age_hrs: float) -> str:
     return f"{int(age_hrs // 24)}d ago"
 
 
-# --- GENERIC FETCHER ---
+# --- ATS LIST & DETAIL FETCHERS ---
 
 def fetch_target(
     target: dict[str, Any],
@@ -198,10 +212,7 @@ def fetch_target(
     if debug:
         elapsed = resp.elapsed.total_seconds()
         print(f"[DEBUG] [{company}] Status: {resp.status_code} ({elapsed:.2f}s)")
-        if not resp.ok or len(resp.text) <= 500:
-            preview = resp.text
-        else:
-            preview = f"{resp.text[:500]}... [truncated, {len(resp.text)} chars total]"
+        preview = resp.text if (not resp.ok or len(resp.text) <= 400) else f"{resp.text[:400]}... [truncated]"
         print(f"[DEBUG] [{company}] Result: {preview}")
 
     resp.raise_for_status()
@@ -225,21 +236,129 @@ def fetch_target(
         else:
             job_url = render_template(fields["url_template"], {**ctx, "id": job_id})
 
+        raw_desc = extract_field(item, fields.get("description"), lookups)
         jobs.append(
             Job(
                 uid=f"{ats}:{slug}:{job_id}",
+                raw_id=job_id,
                 company=company,
                 tier=tier,
                 company_order=company_order,
                 title=extract_field(item, fields.get("title"), lookups),
                 team=extract_field(item, fields.get("team"), lookups),
-                location=extract_field(item, fields.get("location"), lookups),
+                location=extract_field(item, fields.get("location"), lookups).replace("\n", ", "),
                 workplace_type=extract_field(item, fields.get("workplace_type"), lookups) or "Unspecified",
                 url=job_url,
                 posted_at=extract_field(item, fields.get("posted_at"), lookups),
+                description=clean_html_text(raw_desc),
             )
         )
     return jobs
+
+
+def enrich_job_description(
+    target: dict[str, Any],
+    job: Job,
+    fetcher: dict[str, Any],
+    debug: bool = False,
+) -> None:
+    """Fetches full JD for ATS providers that omit descriptions from list endpoints."""
+    if job.description or "detail_fetcher" not in fetcher:
+        return
+
+    detail_cfg = fetcher["detail_fetcher"]
+    ctx = {
+        **{k: str(v) for k, v in target.items() if isinstance(v, (str, int, float))},
+        "id": job.raw_id,
+    }
+    url = render_template(detail_cfg["url_template"], ctx)
+    headers = {**DEFAULT_HEADERS, **render_template(detail_cfg.get("headers", {}), ctx)}
+
+    if debug:
+        print(f"[DEBUG] [{job.company}] Fetching JD detail -> GET {url}")
+
+    try:
+        resp = requests.get(url, headers=headers, timeout=TIMEOUT)
+        resp.raise_for_status()
+        raw_desc = extract_field(resp.json(), detail_cfg["description_field"], {})
+        job.description = clean_html_text(raw_desc)
+    except Exception as exc:
+        if debug:
+            print(f"[DEBUG] [{job.company}] Detail fetch failed for {job.title}: {exc}")
+
+
+# --- GEMINI RESUME MATCHER & COVER LETTER GENERATOR ---
+
+def evaluate_job_with_gemini(
+    job: Job,
+    resume_text: str,
+    api_key: str,
+    debug: bool = False,
+) -> None:
+    jd_snippet = (job.description or "No detailed job description provided.")[:12000]
+    prompt = f"""You are an expert technical recruiter and career coach evaluating a Software Engineer II (SWE-2) candidate's resume against a job posting.
+
+CANDIDATE RESUME:
+{resume_text}
+
+JOB POSTING:
+Company: {job.company}
+Role Title: {job.title}
+Team: {job.team or 'Not specified'}
+Location: {job.location} ({job.workplace_type})
+Job Description:
+{jd_snippet}
+
+TASKS:
+1. Score the candidate's fit from 0 to 100 based on tech stack overlap, backend/distributed systems/cloud/AI relevance, and years of experience (~2-3 YoE).
+2. Write a crisp 1-2 sentence match_summary explaining why they are a strong or weak fit.
+3. List up to 6 key matching_skills found in both the resume and JD.
+4. List up to 4 missing_skills or potential gaps mentioned in the JD.
+5. Write a tailored, authentic, high-impact cover_letter (150-190 words, 3 short paragraphs) addressed to the {job.company} Hiring Team. Reference only real experience, systems, and metrics from the candidate's resume—never invent skills or projects."""
+
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "temperature": 0.3,
+            "responseMimeType": "application/json",
+            "responseSchema": {
+                "type": "OBJECT",
+                "properties": {
+                    "match_score": {"type": "INTEGER"},
+                    "match_summary": {"type": "STRING"},
+                    "matching_skills": {"type": "ARRAY", "items": {"type": "STRING"}},
+                    "missing_skills": {"type": "ARRAY", "items": {"type": "STRING"}},
+                    "cover_letter": {"type": "STRING"},
+                },
+                "required": [
+                    "match_score",
+                    "match_summary",
+                    "matching_skills",
+                    "missing_skills",
+                    "cover_letter",
+                ],
+            },
+        },
+    }
+
+    if debug:
+        print(f"[DEBUG] [{job.company}] Scoring '{job.title}' with Gemini...")
+
+    resp = requests.post(
+        GEMINI_ENDPOINT,
+        headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+        json=payload,
+        timeout=30,
+    )
+    resp.raise_for_status()
+    raw_text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+    parsed = json.loads(raw_text)
+
+    job.match_score = max(0, min(100, int(parsed.get("match_score", 0))))
+    job.match_summary = parsed.get("match_summary", "").strip()
+    job.matching_skills = parsed.get("matching_skills", [])
+    job.missing_skills = parsed.get("missing_skills", [])
+    job.cover_letter = parsed.get("cover_letter", "").strip()
 
 
 # --- FILTERING, RANKING & DEDUPLICATION ---
@@ -285,7 +404,6 @@ def matches_preferences(
 
 
 def location_rank(job: Job, loc_priority: list[str]) -> int:
-    """Lower index = higher location preference; unmatched locations sort last."""
     loc_l = f"{job.location} {job.workplace_type}".lower()
     for idx, kw in enumerate(loc_priority):
         if _has_keyword(loc_l, [kw]):
@@ -293,13 +411,18 @@ def location_rank(job: Job, loc_priority: list[str]) -> int:
     return len(loc_priority)
 
 
+def job_sort_key(job: Job, loc_priority: list[str]) -> tuple[int, int, str]:
+    score_key = -(job.match_score if job.match_score is not None else -1)
+    return (score_key, location_rank(job, loc_priority), job.title.lower())
+
+
 def company_group_sort_key(
     company_jobs: list[Job], loc_priority: list[str]
-) -> tuple[int, int, int]:
-    """Orders company sections by (company tier, best matching location rank, config order)."""
+) -> tuple[int, int, int, int]:
     first = company_jobs[0]
+    best_score = max((j.match_score if j.match_score is not None else -1) for j in company_jobs)
     best_loc = min(location_rank(j, loc_priority) for j in company_jobs)
-    return (first.tier, best_loc, first.company_order)
+    return (first.tier, -best_score, best_loc, first.company_order)
 
 
 def get_unseen_jobs(
@@ -341,19 +464,36 @@ def print_digest(jobs: list[Job], loc_priority: list[str]) -> None:
 
     print(f"\n=== {len(jobs)} New Job Postings ===\n")
     for company, company_jobs in ordered_groups:
-        sorted_jobs = sorted(
-            company_jobs,
-            key=lambda j: (location_rank(j, loc_priority), j.title.lower()),
-        )
+        sorted_jobs = sorted(company_jobs, key=lambda j: job_sort_key(j, loc_priority))
         tier = sorted_jobs[0].tier
         tier_label = f"[Tier {tier}] " if tier != 999 else ""
         print(f"{tier_label}{company} ({len(sorted_jobs)})")
         for j in sorted_jobs:
             team_tag = f" [{j.team}]" if j.team else ""
             age_tag = f" • {j.age_label}" if j.age_label else ""
-            print(f"  - {j.title}{team_tag} | {j.location} ({j.workplace_type}){age_tag}")
+            score_tag = f" [Match: {j.match_score}/100]" if j.match_score is not None else ""
+            print(f"  - {j.title}{team_tag} | {j.location} ({j.workplace_type}){age_tag}{score_tag}")
             print(f"    {j.url}")
+            if j.match_summary:
+                print(f"    Fit: {j.match_summary}")
+            if j.matching_skills:
+                print(f"    Matched: {', '.join(j.matching_skills)}")
+            if j.missing_skills:
+                print(f"    Gaps: {', '.join(j.missing_skills)}")
+            if j.cover_letter:
+                indented_cl = "\n".join(f"      {line}" for line in j.cover_letter.splitlines())
+                print(f"    Cover Letter:\n{indented_cl}")
         print()
+
+
+def _score_badge_html(score: int | None) -> str:
+    if score is None:
+        return ""
+    bg = "#16a34a" if score >= 80 else ("#d97706" if score >= 65 else "#6b7280")
+    return (
+        f"<span style='background:{bg}; color:#fff; padding:2px 8px; border-radius:12px; "
+        f"font-size:12px; font-weight:bold; margin-left:8px;'>{score}% Match</span>"
+    )
 
 
 def send_email_digest(
@@ -374,23 +514,58 @@ def send_email_digest(
 
     sections = []
     for company, company_jobs in ordered_groups:
-        sorted_jobs = sorted(
-            company_jobs,
-            key=lambda j: (location_rank(j, loc_priority), j.title.lower()),
-        )
+        sorted_jobs = sorted(company_jobs, key=lambda j: job_sort_key(j, loc_priority))
         tier = sorted_jobs[0].tier
         tier_label = f"[Tier {tier}] " if tier != 999 else ""
-        items = "".join(
-            f"<li><a href='{html.escape(j.url)}'><b>{html.escape(j.title)}</b></a> "
-            f"— {html.escape(j.location)} ({html.escape(j.workplace_type)})"
-            f"{f' • <i>{html.escape(j.age_label)}</i>' if j.age_label else ''}</li>"
-            for j in sorted_jobs
-        )
+
+        cards = []
+        for j in sorted_jobs:
+            age_html = f" &bull; <i>{html.escape(j.age_label)}</i>" if j.age_label else ""
+            fit_html = (
+                f"<div style='margin-top:6px; color:#1f2937; font-size:14px;'>"
+                f"<b>Fit:</b> {html.escape(j.match_summary)}</div>"
+                if j.match_summary
+                else ""
+            )
+            skills_html = ""
+            if j.matching_skills or j.missing_skills:
+                matched_str = html.escape(", ".join(j.matching_skills)) if j.matching_skills else "None"
+                missing_str = html.escape(", ".join(j.missing_skills)) if j.missing_skills else "None"
+                skills_html = (
+                    f"<div style='margin-top:4px; font-size:13px; color:#4b5563;'>"
+                    f"<b>Matched:</b> {matched_str} &nbsp;|&nbsp; <b>Gaps:</b> {missing_str}</div>"
+                )
+            cl_html = (
+                f"<details style='margin-top:8px;' open>"
+                f"<summary style='cursor:pointer; font-size:13px; font-weight:bold; color:#2563eb;'>"
+                f"Tailored Cover Letter</summary>"
+                f"<div style='margin-top:6px; padding:10px 14px; background:#f8fafc; "
+                f"border-left:3px solid #2563eb; font-size:13px; line-height:1.5; "
+                f"white-space:pre-wrap; color:#111827;'>{html.escape(j.cover_letter)}</div>"
+                f"</details>"
+                if j.cover_letter
+                else ""
+            )
+
+            cards.append(
+                f"<div style='border:1px solid #e5e7eb; border-radius:8px; padding:12px 14px; margin-bottom:12px;'>"
+                f"<div style='font-size:16px;'>"
+                f"<a href='{html.escape(j.url)}' style='color:#1d4ed8; text-decoration:none;'>"
+                f"<b>{html.escape(j.title)}</b></a>{_score_badge_html(j.match_score)}</div>"
+                f"<div style='font-size:13px; color:#6b7280; margin-top:2px;'>"
+                f"{html.escape(j.location)} ({html.escape(j.workplace_type)}){age_html}</div>"
+                f"{fit_html}{skills_html}{cl_html}</div>"
+            )
+
         sections.append(
-            f"<h3>{html.escape(tier_label + company)} ({len(sorted_jobs)})</h3><ul>{items}</ul>"
+            f"<h3 style='margin-top:22px; margin-bottom:10px; border-bottom:1px solid #d1d5db; padding-bottom:4px;'>"
+            f"{html.escape(tier_label + company)} ({len(sorted_jobs)})</h3>{''.join(cards)}"
         )
 
-    html_body = f"<h2>{len(jobs)} New Job Postings Today</h2>{''.join(sections)}"
+    html_body = (
+        f"<div style='font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif; max-width:720px;'>"
+        f"<h2>{len(jobs)} New Job Postings Today</h2>{''.join(sections)}</div>"
+    )
 
     msg = MIMEMultipart("alternative")
     msg["Subject"] = f"Daily Job Digest: {len(jobs)} new roles"
@@ -406,56 +581,24 @@ def send_email_digest(
 # --- CLI & ENTRYPOINT ---
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Daily multi-ATS job scraper")
-    parser.add_argument(
-        "-m", "--mode",
-        choices=["print", "email"],
-        default="print",
-        help="Delivery mode: 'print' to stdout or 'email' via Gmail SMTP (default: print)",
-    )
-    parser.add_argument(
-        "-c", "--config",
-        default="config.json",
-        help="Path to JSON configuration file (default: config.json)",
-    )
-    parser.add_argument(
-        "-l", "--location",
-        nargs="+",
-        help="Override location_keywords from CLI (e.g. -l chennai bengaluru remote)",
-    )
-    parser.add_argument(
-        "--hours",
-        type=float,
-        help="Override max_age_hours from CLI (e.g. --hours 24 or --hours 72)",
-    )
+    parser = argparse.ArgumentParser(description="Daily multi-ATS job scraper with AI resume matching")
+    parser.add_argument("-m", "--mode", choices=["print", "email"], default="print")
+    parser.add_argument("-c", "--config", default="config.json", help="Path to config.json")
+    parser.add_argument("-r", "--resume", default="resume.txt", help="Path to resume text file")
+    parser.add_argument("-l", "--location", nargs="+", help="Override location_keywords")
+    parser.add_argument("--hours", type=float, help="Override max_age_hours")
+    parser.add_argument("--min-score", type=int, help="Minimum AI match score (0-100) to include")
+    parser.add_argument("--skip-ai", action="store_true", help="Skip Gemini scoring & cover letters")
     parser.add_argument(
         "-a", "--all", "--no-exclude",
         dest="ignore_excludes",
         action="store_true",
-        help="Bypass exclude lists and max_age_hours age limit (show all open roles)",
+        help="Bypass exclude lists and max_age_hours",
     )
-    parser.add_argument(
-        "--exclude-title",
-        nargs="+",
-        default=[],
-        help="Extra title keywords to exclude for this run",
-    )
-    parser.add_argument(
-        "--exclude-location",
-        nargs="+",
-        default=[],
-        help="Extra location keywords to exclude for this run",
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Check for unseen jobs without writing them to seen_jobs.db",
-    )
-    parser.add_argument(
-        "-d", "--debug",
-        action="store_true",
-        help="Print each URL hit, HTTP status, response snippet, and match counts",
-    )
+    parser.add_argument("--exclude-title", nargs="+", default=[])
+    parser.add_argument("--exclude-location", nargs="+", default=[])
+    parser.add_argument("--dry-run", action="store_true", help="Do not write to seen_jobs.db")
+    parser.add_argument("-d", "--debug", action="store_true", help="Verbose debug logging")
     return parser.parse_args()
 
 
@@ -466,8 +609,22 @@ if __name__ == "__main__":
     fetchers = config["fetchers"]
     default_filters = config.get("filters", {})
     loc_priority = default_filters.get("location_priority", [])
+    min_score = args.min_score if args.min_score is not None else default_filters.get("min_match_score", 0)
 
-    new_matches: list[Job] = []
+    resume_text = ""
+    gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not args.skip_ai:
+        resume_path = Path(args.resume)
+        if resume_path.exists():
+            resume_text = resume_path.read_text(encoding="utf-8").strip()
+        else:
+            print(f"[WARN] Resume file '{args.resume}' not found; skipping AI scoring.")
+        if not gemini_key:
+            print("[WARN] GEMINI_API_KEY not set; skipping AI scoring.")
+
+    use_ai = bool(resume_text and gemini_key and not args.skip_ai)
+
+    final_matches: list[Job] = []
     for idx, target in enumerate(config["targets"]):
         ats = target["ats"]
         company = target["company"]
@@ -502,22 +659,35 @@ if __name__ == "__main__":
         unseen = get_unseen_jobs(matched, dry_run=args.dry_run)
 
         if args.debug:
-            age_window = "OFF (--all)" if args.ignore_excludes else f"{active_filters.get('max_age_hours', 'none')}h"
             print(
-                f"[DEBUG] [{company}] Max age: {age_window} | Counts -> "
-                f"fetched: {len(jobs)}, matched: {len(matched)}, unseen: {len(unseen)}"
+                f"[DEBUG] [{company}] Counts -> fetched: {len(jobs)}, "
+                f"matched: {len(matched)}, unseen: {len(unseen)}"
             )
 
-        new_matches.extend(unseen)
+        for job in unseen:
+            if use_ai:
+                enrich_job_description(target, job, fetchers[ats], debug=args.debug)
+                try:
+                    evaluate_job_with_gemini(job, resume_text, gemini_key, debug=args.debug)
+                except Exception as exc:
+                    print(f"[WARN] Gemini evaluation failed for {company} - {job.title}: {exc}")
 
-    if not new_matches:
+            if job.match_score is None or job.match_score >= min_score or args.ignore_excludes:
+                final_matches.append(job)
+            elif args.debug:
+                print(
+                    f"[DEBUG] [{company}] Dropped '{job.title}' "
+                    f"(score {job.match_score} < min_match_score {min_score})"
+                )
+
+    if not final_matches:
         if args.mode == "print":
             print("No new matching jobs found.")
     elif args.mode == "print":
-        print_digest(new_matches, loc_priority)
+        print_digest(final_matches, loc_priority)
     elif args.mode == "email":
         send_email_digest(
-            new_matches,
+            final_matches,
             recipient=os.environ["ALERT_TO_EMAIL"],
             sender=os.environ["GMAIL_SENDER"],
             app_password=os.environ["GMAIL_APP_PASSWORD"],

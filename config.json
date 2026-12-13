@@ -1,6 +1,7 @@
 {
     "filters": {
         "max_age_hours": 24,
+        "min_match_score": 60,
         "title_keywords": [
             "swe-2",
             "swe 2",
@@ -87,6 +88,108 @@
             "remote",
             "india"
         ]
+    },
+    "fetchers": {
+        "ashby": {
+            "method": "GET",
+            "url_template": "https://api.ashbyhq.com/posting-api/job-board/{slug}",
+            "items_path": "jobs",
+            "fields": {
+                "id": [
+                    "id",
+                    "jobUrl"
+                ],
+                "title": "title",
+                "team": [
+                    "team",
+                    "department"
+                ],
+                "location": [
+                    "location",
+                    "secondaryLocations[].location"
+                ],
+                "workplace_type": "workplaceType",
+                "posted_at": "publishedAt",
+                "description": "descriptionPlain",
+                "url_field": "jobUrl"
+            }
+        },
+        "greenhouse": {
+            "method": "GET",
+            "url_template": "https://boards-api.greenhouse.io/v1/boards/{slug}/jobs?content=true",
+            "items_path": "jobs",
+            "fields": {
+                "id": "id",
+                "title": "title",
+                "location": "location.name",
+                "posted_at": [
+                    "first_published",
+                    "updated_at"
+                ],
+                "description": "content",
+                "url_field": "absolute_url"
+            }
+        },
+        "lever": {
+            "method": "GET",
+            "url_template": "https://api.lever.co/v0/postings/{slug}?mode=json",
+            "items_path": "$",
+            "fields": {
+                "id": "id",
+                "title": "text",
+                "team": "categories.team",
+                "location": "categories.location",
+                "workplace_type": "workplaceType",
+                "posted_at": "createdAt",
+                "description": "descriptionPlain",
+                "url_field": "hostedUrl"
+            }
+        },
+        "smartrecruiters": {
+            "method": "GET",
+            "url_template": "https://api.smartrecruiters.com/v1/companies/{slug}/postings?limit=100",
+            "items_path": "content",
+            "fields": {
+                "id": "id",
+                "title": "name",
+                "team": "department.label",
+                "location": [
+                    "location.city",
+                    "location.country"
+                ],
+                "posted_at": "releasedDate",
+                "url_template": "https://jobs.smartrecruiters.com/{slug}/{id}"
+            },
+            "detail_fetcher": {
+                "url_template": "https://api.smartrecruiters.com/v1/companies/{slug}/postings/{id}",
+                "description_field": [
+                    "jobAd.sections.jobDescription.text",
+                    "jobAd.sections.qualifications.text"
+                ]
+            }
+        },
+        "workday": {
+            "method": "POST",
+            "url_template": "https://{host}/wday/cxs/{tenant}/{site}/jobs",
+            "body_template": {
+                "appliedFacets": {},
+                "limit": 20,
+                "offset": 0,
+                "searchText": "Software Engineer"
+            },
+            "items_path": "jobPostings",
+            "fields": {
+                "id": "externalPath",
+                "title": "title",
+                "location": "locationsText",
+                "posted_at": "postedOn",
+                "url_template": "https://{host}/en-US/{site}{id}"
+            },
+            "detail_fetcher": {
+                "url_template": "https://{host}/wday/cxs/{tenant}/{site}{id}",
+                "description_field": "jobPostingInfo.jobDescription"
+            }
+        }
     },
     "fetchers": {
         "ashby": {
