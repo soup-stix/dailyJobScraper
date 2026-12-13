@@ -5,17 +5,21 @@ import os
 import re
 import smtplib
 import sqlite3
+import threading
 import time
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 import requests
+from requests.adapters import HTTPAdapter
 
-TIMEOUT = 20
+TIMEOUT = 15
 DEFAULT_HEADERS = {
     "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     "Accept": "application/json",
@@ -43,6 +47,48 @@ class Job:
     matching_skills: list[str] = field(default_factory=list)
     missing_skills: list[str] = field(default_factory=list)
     cover_letter: str = ""
+
+
+# --- THREAD-SAFE HTTP CLIENT WITH CONNECTION POOLING & PER-HOST PACING ---
+
+class RateLimitedHttpClient:
+    """Thread-safe HTTP client with per-thread keep-alive pools and per-host pacing."""
+
+    def __init__(self, per_host_interval: float = 0.25):
+        self.per_host_interval = per_host_interval
+        self._local = threading.local()
+        self._host_locks: dict[str, threading.Lock] = defaultdict(threading.Lock)
+        self._last_request_ts: dict[str, float] = {}
+        self._guard = threading.Lock()
+
+    def _get_session(self) -> requests.Session:
+        session = getattr(self._local, "session", None)
+        if session is None:
+            session = requests.Session()
+            adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+            session.mount("https://", adapter)
+            session.mount("http://", adapter)
+            self._local.session = session
+        return session
+
+    def _pace_host(self, url: str) -> None:
+        host = urlparse(url).netloc.lower()
+        with self._guard:
+            lock = self._host_locks[host]
+        with lock:
+            now = time.monotonic()
+            last = self._last_request_ts.get(host, 0.0)
+            wait = self.per_host_interval - (now - last)
+            if wait > 0:
+                time.sleep(wait)
+            self._last_request_ts[host] = time.monotonic()
+
+    def request(self, method: str, url: str, **kwargs: Any) -> requests.Response:
+        self._pace_host(url)
+        return self._get_session().request(method, url, **kwargs)
+
+
+HTTP = RateLimitedHttpClient(per_host_interval=0.25)
 
 
 # --- JSON PATH, HTML & TEMPLATE HELPERS ---
@@ -194,22 +240,16 @@ def fetch_target(
     headers = {**DEFAULT_HEADERS, **render_template(fetcher.get("headers", {}), ctx)}
     method = fetcher.get("method", "GET").upper()
 
-    if debug:
-        print(f"\n[DEBUG] [{company}] (Tier {tier}) {method} {url}")
-
+    t0 = time.monotonic()
     if method == "POST":
         body = render_template(fetcher.get("body_template", {}), ctx)
-        if debug:
-            print(f"[DEBUG] [{company}] Payload: {json.dumps(body)}")
-        resp = requests.post(url, json=body, headers=headers, timeout=TIMEOUT)
+        resp = HTTP.request("POST", url, json=body, headers=headers, timeout=TIMEOUT)
     else:
-        resp = requests.get(url, headers=headers, timeout=TIMEOUT)
+        resp = HTTP.request("GET", url, headers=headers, timeout=TIMEOUT)
 
+    elapsed = time.monotonic() - t0
     if debug:
-        elapsed = resp.elapsed.total_seconds()
-        print(f"[DEBUG] [{company}] Status: {resp.status_code} ({elapsed:.2f}s)")
-        preview = resp.text if (not resp.ok or len(resp.text) <= 400) else f"{resp.text[:400]}... [truncated]"
-        print(f"[DEBUG] [{company}] Result: {preview}")
+        print(f"[DEBUG] [{company}] (Tier {tier}) {method} {url} -> {resp.status_code} ({elapsed:.2f}s)")
 
     resp.raise_for_status()
     raw_json = resp.json()
@@ -269,20 +309,22 @@ def enrich_job_description(
     url = render_template(detail_cfg["url_template"], ctx)
     headers = {**DEFAULT_HEADERS, **render_template(detail_cfg.get("headers", {}), ctx)}
 
-    if debug:
-        print(f"[DEBUG] [{job.company}] Fetching JD detail -> GET {url}")
-
     try:
-        resp = requests.get(url, headers=headers, timeout=TIMEOUT)
+        resp = HTTP.request("GET", url, headers=headers, timeout=TIMEOUT)
         resp.raise_for_status()
         raw_desc = extract_field(resp.json(), detail_cfg["description_field"], {})
         job.description = clean_html_text(raw_desc)
+        if debug:
+            print(f"[DEBUG] [{job.company}] Loaded JD ({len(job.description)} chars) for '{job.title}'")
     except Exception as exc:
         if debug:
-            print(f"[DEBUG] [{job.company}] Detail fetch failed for {job.title}: {exc}")
+            print(f"[DEBUG] [{job.company}] Detail fetch failed for '{job.title}': {exc}")
 
 
 # --- GEMINI RESUME MATCHER & COVER LETTER GENERATOR ---
+
+_MODEL_LOCK = threading.Lock()
+
 
 def resolve_gemini_models(api_key: str, debug: bool = False) -> list[str]:
     preferred = [
@@ -294,10 +336,11 @@ def resolve_gemini_models(api_key: str, debug: bool = False) -> list[str]:
         "gemini-2.0-flash",
     ]
     try:
-        resp = requests.get(
+        resp = HTTP.request(
+            "GET",
             f"{GEMINI_BASE_URL}/models",
             headers={"x-goog-api-key": api_key},
-            timeout=15,
+            timeout=10,
         )
         if resp.ok:
             available = []
@@ -378,27 +421,32 @@ TASKS:
     }
 
     last_error = "No candidate Gemini models available"
-    for model in list(candidate_models):
+    with _MODEL_LOCK:
+        models_snapshot = list(candidate_models)
+
+    for model in models_snapshot:
         url = f"{GEMINI_BASE_URL}/models/{model}:generateContent"
         if debug:
             print(f"[DEBUG] [{job.company}] Scoring '{job.title}' via {model}...")
 
         for attempt in range(2):
-            resp = requests.post(
+            resp = HTTP.request(
+                "POST",
                 url,
                 headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
                 json=payload,
-                timeout=35,
+                timeout=30,
             )
             if resp.status_code == 404:
                 last_error = f"404 Not Found for model '{model}'"
-                if model in candidate_models:
-                    candidate_models.remove(model)
+                with _MODEL_LOCK:
+                    if model in candidate_models:
+                        candidate_models.remove(model)
                 break
             if resp.status_code == 429 and attempt == 0:
                 if debug:
-                    print(f"[DEBUG] [{job.company}] 429 rate limit on {model}; sleeping 8s and retrying...")
-                time.sleep(8)
+                    print(f"[DEBUG] [{job.company}] 429 rate limit on {model}; sleeping 6s and retrying...")
+                time.sleep(6)
                 continue
             if not resp.ok:
                 last_error = f"HTTP {resp.status_code} ({model}): {resp.text[:300]}"
@@ -413,7 +461,6 @@ TASKS:
             job.matching_skills = parsed.get("matching_skills", [])
             job.missing_skills = parsed.get("missing_skills", [])
             job.cover_letter = parsed.get("cover_letter", "").strip()
-            time.sleep(1.5)
             return
 
     raise RuntimeError(last_error)
@@ -589,14 +636,12 @@ def _skill_pills_html(skills: list[str], kind: str) -> str:
         bg, fg, border = "#ecfdf5", "#065f46", "#a7f3d0"
     else:
         bg, fg, border = "#fffbeb", "#92400e", "#fde68a"
-    pills = []
-    for s in skills:
-        pills.append(
-            f"<span style='display:inline-block; background-color:{bg}; color:{fg}; "
-            f"border:1px solid {border}; padding:2px 8px; border-radius:4px; "
-            f"font-size:11px; font-weight:600; margin:2px 4px 2px 0;'>{html.escape(s)}</span>"
-        )
-    return "".join(pills)
+    return "".join(
+        f"<span style='display:inline-block; background-color:{bg}; color:{fg}; "
+        f"border:1px solid {border}; padding:2px 8px; border-radius:4px; "
+        f"font-size:11px; font-weight:600; margin:2px 4px 2px 0;'>{html.escape(s)}</span>"
+        for s in skills
+    )
 
 
 def _cover_letter_paragraphs_html(text: str) -> str:
@@ -649,7 +694,6 @@ def build_html_digest(jobs: list[Job], loc_priority: list[str]) -> str:
             safe_url = html.escape(j.url)
             safe_title = html.escape(j.title)
 
-            # Right column: Score Pill + Prominent Apply Button
             score_html = _score_pill_html(j.match_score)
             score_block = f"<div style='margin-bottom:8px;'>{score_html}</div>" if score_html else ""
             right_cell = (
@@ -662,7 +706,6 @@ def build_html_digest(jobs: list[Job], loc_priority: list[str]) -> str:
                 f"</td>"
             )
 
-            # Fit Summary Callout
             fit_block = ""
             if j.match_summary:
                 fit_block = (
@@ -672,7 +715,6 @@ def build_html_digest(jobs: list[Job], loc_priority: list[str]) -> str:
                     f"<b>Resume Fit:</b> {html.escape(j.match_summary)}</div>"
                 )
 
-            # Skills Matrix
             skills_block = ""
             if j.matching_skills or j.missing_skills:
                 rows = []
@@ -692,7 +734,6 @@ def build_html_digest(jobs: list[Job], loc_priority: list[str]) -> str:
                     )
                 skills_block = f"<div style='margin-top:12px;'>{''.join(rows)}</div>"
 
-            # Stationery Cover Letter Card
             cover_letter_block = ""
             if j.cover_letter:
                 cover_letter_block = (
@@ -711,7 +752,6 @@ def build_html_digest(jobs: list[Job], loc_priority: list[str]) -> str:
                     f"</td></tr></table>"
                 )
 
-            # Direct URL Footer Strip
             footer_strip = (
                 f"<div style='margin-top:12px; padding-top:10px; border-top:1px dashed #e2e8f0; "
                 f"font-size:11px; color:#64748b; word-break:break-all;'>"
@@ -762,7 +802,6 @@ def build_html_digest(jobs: list[Job], loc_priority: list[str]) -> str:
     <tr>
       <td align="center">
         <table width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:680px;">
-          <!-- Top Banner -->
           <tr>
             <td style="background-color:#0f172a; border-radius:12px; padding:24px 26px; color:#ffffff;">
               <div style="font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:1px; color:#93c5fd;">
@@ -789,15 +828,11 @@ def build_html_digest(jobs: list[Job], loc_priority: list[str]) -> str:
               </table>
             </td>
           </tr>
-
-          <!-- Company Groups -->
           <tr>
             <td>
               {''.join(company_sections)}
             </td>
           </tr>
-
-          <!-- Footer -->
           <tr>
             <td align="center" style="padding:20px 10px 8px 10px; font-size:12px; color:#94a3b8;">
               Ranked by Company Tier &rarr; Resume Fit Score &rarr; Location Preference
@@ -843,12 +878,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("-l", "--location", nargs="+", help="Override location_keywords")
     parser.add_argument("--hours", type=float, help="Override max_age_hours")
     parser.add_argument("--min-score", type=int, help="Minimum AI match score (0-100) to include")
+    parser.add_argument("--workers", type=int, default=10, help="Concurrent board fetch workers (default: 10)")
     parser.add_argument("--skip-ai", action="store_true", help="Skip Gemini scoring & cover letters")
-    parser.add_argument(
-        "--save-html",
-        default="",
-        help="Optional path to save rendered HTML digest locally for browser preview",
-    )
+    parser.add_argument("--save-html", default="", help="Optional path to save HTML preview")
     parser.add_argument(
         "-a", "--all", "--no-exclude",
         dest="ignore_excludes",
@@ -863,6 +895,7 @@ def parse_args() -> argparse.Namespace:
 
 
 if __name__ == "__main__":
+    run_start = time.monotonic()
     args = parse_args()
     now_utc = datetime.now(timezone.utc)
     config = json.loads(Path(args.config).read_text(encoding="utf-8"))
@@ -883,21 +916,38 @@ if __name__ == "__main__":
             print("[WARN] GEMINI_API_KEY env var is empty/missing; skipping AI scoring.")
 
     use_ai = bool(resume_text and gemini_key and not args.skip_ai)
-    candidate_models = resolve_gemini_models(gemini_key, debug=args.debug) if use_ai else []
 
-    final_matches: list[Job] = []
-    for idx, target in enumerate(config["targets"]):
+    # 1. Fetch all career boards in parallel (with per-host Workday rate protection)
+    fetch_start = time.monotonic()
+    targets = config["targets"]
+    fetched_by_idx: dict[int, list[Job]] = {}
+
+    def _fetch_worker(idx: int, target: dict[str, Any]) -> tuple[int, list[Job]]:
         ats = target["ats"]
         company = target["company"]
         if ats not in fetchers:
             print(f"[WARN] Unknown ATS '{ats}' for {company}")
-            continue
-
+            return (idx, [])
         try:
-            jobs = fetch_target(target, fetchers[ats], company_order=idx, debug=args.debug)
+            return (idx, fetch_target(target, fetchers[ats], company_order=idx, debug=args.debug))
         except Exception as exc:
             print(f"[WARN] Failed {company} ({ats}): {exc}")
-            continue
+            return (idx, [])
+
+    with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+        futures = [pool.submit(_fetch_worker, idx, t) for idx, t in enumerate(targets)]
+        for fut in as_completed(futures):
+            idx, jobs = fut.result()
+            fetched_by_idx[idx] = jobs
+
+    # 2. Filter & deduplicate in deterministic config order
+    target_by_idx = dict(enumerate(targets))
+    unseen_queue: list[tuple[dict[str, Any], Job]] = []
+
+    for idx in range(len(targets)):
+        target = target_by_idx[idx]
+        company = target["company"]
+        jobs = fetched_by_idx.get(idx, [])
 
         active_filters = {**default_filters, **target.get("filters", {})}
         if args.location:
@@ -919,27 +969,52 @@ if __name__ == "__main__":
         ]
         unseen = get_unseen_jobs(matched, dry_run=args.dry_run)
 
-        if args.debug:
+        if args.debug and (matched or unseen):
             print(
                 f"[DEBUG] [{company}] Counts -> fetched: {len(jobs)}, "
                 f"matched: {len(matched)}, unseen: {len(unseen)}"
             )
 
         for job in unseen:
-            if use_ai:
-                enrich_job_description(target, job, fetchers[ats], debug=args.debug)
-                try:
-                    evaluate_job_with_gemini(job, resume_text, gemini_key, candidate_models, debug=args.debug)
-                except Exception as exc:
-                    print(f"[WARN] Gemini evaluation failed for {company} - {job.title}: {exc}")
+            unseen_queue.append((target, job))
 
-            if job.match_score is None or job.match_score >= min_score or args.ignore_excludes:
-                final_matches.append(job)
-            elif args.debug:
-                print(
-                    f"[DEBUG] [{company}] Dropped '{job.title}' "
-                    f"(score {job.match_score} < min_match_score {min_score})"
-                )
+    fetch_elapsed = time.monotonic() - fetch_start
+    if args.debug:
+        print(f"[DEBUG] Board fetch & filter completed in {fetch_elapsed:.2f}s ({len(unseen_queue)} unseen matches)")
+
+    # 3. Enrich full JDs and run Gemini scoring concurrently for unseen matches
+    ai_start = time.monotonic()
+    if use_ai and unseen_queue:
+        candidate_models = resolve_gemini_models(gemini_key, debug=args.debug)
+
+        def _ai_worker(item: tuple[dict[str, Any], Job]) -> Job:
+            target, job = item
+            enrich_job_description(target, job, fetchers[target["ats"]], debug=args.debug)
+            try:
+                evaluate_job_with_gemini(job, resume_text, gemini_key, candidate_models, debug=args.debug)
+            except Exception as exc:
+                print(f"[WARN] Gemini evaluation failed for {job.company} - {job.title}: {exc}")
+            return job
+
+        with ThreadPoolExecutor(max_workers=3) as ai_pool:
+            evaluated_jobs = list(ai_pool.map(_ai_worker, unseen_queue))
+    else:
+        evaluated_jobs = [job for _, job in unseen_queue]
+
+    final_matches: list[Job] = []
+    for job in evaluated_jobs:
+        if job.match_score is None or job.match_score >= min_score or args.ignore_excludes:
+            final_matches.append(job)
+        elif args.debug:
+            print(
+                f"[DEBUG] [{job.company}] Dropped '{job.title}' "
+                f"(score {job.match_score} < min_match_score {min_score})"
+            )
+
+    if args.debug:
+        ai_elapsed = time.monotonic() - ai_start
+        total_elapsed = time.monotonic() - run_start
+        print(f"[DEBUG] AI stage: {ai_elapsed:.2f}s | Total runtime: {total_elapsed:.2f}s")
 
     if args.save_html and final_matches:
         Path(args.save_html).write_text(

@@ -228,6 +228,10 @@
                     "updated_at"
                 ],
                 "url_field": "absolute_url"
+            },
+            "detail_fetcher": {
+                "url_template": "https://boards-api.greenhouse.io/v1/boards/{slug}/jobs/{id}",
+                "description_field": "content"
             }
         },
         "lever": {
