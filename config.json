@@ -1,5 +1,6 @@
 {
     "filters": {
+        "max_age_hours": 24,
         "title_keywords": [
             "swe-2",
             "swe 2",
@@ -89,36 +90,26 @@
     },
     "fetchers": {
         "ashby": {
-            "method": "POST",
-            "url_template": "https://jobs.ashbyhq.com/api/non-user-graphql?op=ApiJobBoardWithTeams",
-            "body_template": {
-                "operationName": "ApiJobBoardWithTeams",
-                "variables": {
-                    "organizationHostedJobsPageName": "{slug}"
-                },
-                "query": "query ApiJobBoardWithTeams($organizationHostedJobsPageName: String!) { jobBoard: jobBoardWithTeams(organizationHostedJobsPageName: $organizationHostedJobsPageName) { teams { id name externalName } jobPostings { id title teamId locationName workplaceType secondaryLocations { locationName } } } }"
-            },
-            "items_path": "data.jobBoard.jobPostings",
-            "lookups": {
-                "teams": {
-                    "items_path": "data.jobBoard.teams",
-                    "key": "id",
-                    "value": [
-                        "externalName",
-                        "name"
-                    ]
-                }
-            },
+            "method": "GET",
+            "url_template": "https://api.ashbyhq.com/posting-api/job-board/{slug}",
+            "items_path": "jobs",
             "fields": {
-                "id": "id",
+                "id": [
+                    "id",
+                    "jobUrl"
+                ],
                 "title": "title",
-                "team": "@teams:teamId",
+                "team": [
+                    "team",
+                    "department"
+                ],
                 "location": [
-                    "locationName",
-                    "secondaryLocations[].locationName"
+                    "location",
+                    "secondaryLocations[].location"
                 ],
                 "workplace_type": "workplaceType",
-                "url_template": "https://jobs.ashbyhq.com/{slug}/{id}"
+                "posted_at": "publishedAt",
+                "url_field": "jobUrl"
             }
         },
         "greenhouse": {
@@ -129,7 +120,25 @@
                 "id": "id",
                 "title": "title",
                 "location": "location.name",
+                "posted_at": [
+                    "first_published",
+                    "updated_at"
+                ],
                 "url_field": "absolute_url"
+            }
+        },
+        "lever": {
+            "method": "GET",
+            "url_template": "https://api.lever.co/v0/postings/{slug}?mode=json",
+            "items_path": "$",
+            "fields": {
+                "id": "id",
+                "title": "text",
+                "team": "categories.team",
+                "location": "categories.location",
+                "workplace_type": "workplaceType",
+                "posted_at": "createdAt",
+                "url_field": "hostedUrl"
             }
         },
         "smartrecruiters": {
@@ -144,6 +153,7 @@
                     "location.city",
                     "location.country"
                 ],
+                "posted_at": "releasedDate",
                 "url_template": "https://jobs.smartrecruiters.com/{slug}/{id}"
             }
         },
@@ -161,6 +171,7 @@
                 "id": "externalPath",
                 "title": "title",
                 "location": "locationsText",
+                "posted_at": "postedOn",
                 "url_template": "https://{host}/en-US/{site}{id}"
             }
         }

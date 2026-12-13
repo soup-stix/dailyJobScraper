@@ -31,7 +31,7 @@ jobs:
           GMAIL_SENDER: ${{ secrets.GMAIL_SENDER }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           ALERT_TO_EMAIL: ${{ secrets.ALERT_TO_EMAIL }}
-        run: python scraper.py --mode email --debug
+        run: python scraper.py --mode email --hours 26 --debug
 
       - name: Persist seen_jobs.db
         run: |

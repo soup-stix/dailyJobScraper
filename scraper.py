@@ -1,197 +1,3 @@
-# import html
-# import os
-# import smtplib
-# import sqlite3
-# from collections import defaultdict
-# from dataclasses import dataclass
-# from email.mime.multipart import MIMEMultipart
-# from email.mime.text import MIMEText
-# import requests
-
-# TIMEOUT = 15
-
-# @dataclass
-# class Job:
-#     uid: str
-#     company: str
-#     title: str
-#     team: str
-#     location: str
-#     workplace_type: str
-#     url: str
-
-
-# # --- 1. ATS ADAPTERS ---
-
-# def fetch_ashby(company: str, slug: str) -> list[Job]:
-#     url = "https://jobs.ashbyhq.com/api/non-user-graphql?op=ApiJobBoardWithTeams"
-#     payload = {
-#         "operationName": "ApiJobBoardWithTeams",
-#         "variables": {"organizationHostedJobsPageName": slug},
-#         "query": """
-#         query ApiJobBoardWithTeams($organizationHostedJobsPageName: String!) {
-#           jobBoard: jobBoardWithTeams(
-#             organizationHostedJobsPageName: $organizationHostedJobsPageName
-#           ) {
-#             teams { id name externalName }
-#             jobPostings {
-#               id title teamId locationName workplaceType
-#               secondaryLocations { locationName }
-#             }
-#           }
-#         }
-#         """,
-#     }
-#     board = requests.post(url, json=payload, timeout=TIMEOUT).json()["data"]["jobBoard"]
-#     teams = {t["id"]: (t["externalName"] or t["name"]) for t in board["teams"]}
-
-#     jobs = []
-#     for p in board["jobPostings"]:
-#         locs = [p["locationName"]] + [
-#             s["locationName"] for s in p.get("secondaryLocations", [])
-#         ]
-#         jobs.append(
-#             Job(
-#                 uid=f"ashby:{slug}:{p['id']}",
-#                 company=company,
-#                 title=p["title"],
-#                 team=teams.get(p["teamId"], ""),
-#                 location=", ".join(filter(None, locs)),
-#                 workplace_type=p.get("workplaceType") or "Unspecified",
-#                 url=f"https://jobs.ashbyhq.com/{slug}/{p['id']}",
-#             )
-#         )
-#     return jobs
-
-
-# def fetch_greenhouse(company: str, slug: str) -> list[Job]:
-#     url = f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs"
-#     data = requests.get(url, timeout=TIMEOUT).json()
-#     return [
-#         Job(
-#             uid=f"greenhouse:{slug}:{p['id']}",
-#             company=company,
-#             title=p["title"],
-#             team="",
-#             location=p.get("location", {}).get("name", ""),
-#             workplace_type="Unspecified",
-#             url=p["absolute_url"],
-#         )
-#         for p in data.get("jobs", [])
-#     ]
-
-
-# def fetch_lever(company: str, slug: str) -> list[Job]:
-#     url = f"https://api.lever.co/v0/postings/{slug}?mode=json"
-#     data = requests.get(url, timeout=TIMEOUT).json()
-#     return [
-#         Job(
-#             uid=f"lever:{slug}:{p['id']}",
-#             company=company,
-#             title=p["text"],
-#             team=p.get("categories", {}).get("team", ""),
-#             location=p.get("categories", {}).get("location", ""),
-#             workplace_type=p.get("workplaceType", "Unspecified"),
-#             url=p["hostedUrl"],
-#         )
-#         for p in data
-#     ]
-
-
-# # --- 2. FILTERING & DEDUPLICATION ---
-
-# def matches_preferences(job: Job, title_keywords: list[str], location_keywords: list[str]) -> bool:
-#     title_l = job.title.lower()
-#     loc_l = f"{job.location} {job.workplace_type}".lower()
-
-#     title_ok = not title_keywords or any(kw.lower() in title_l for kw in title_keywords)
-#     loc_ok = not location_keywords or any(kw.lower() in loc_l for kw in location_keywords)
-#     return title_ok and loc_ok
-
-
-# def get_unseen_jobs(jobs: list[Job], db_path: str = "seen_jobs.db") -> list[Job]:
-#     with sqlite3.connect(db_path) as conn:
-#         conn.execute(
-#             "CREATE TABLE IF NOT EXISTS seen (uid TEXT PRIMARY KEY, first_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
-#         )
-#         new_jobs = []
-#         for job in jobs:
-#             cur = conn.execute("INSERT OR IGNORE INTO seen (uid) VALUES (?)", (job.uid,))
-#             if cur.rowcount == 1:
-#                 new_jobs.append(job)
-#         return new_jobs
-
-
-# # --- 3. HTML EMAIL DIGEST ---
-
-# def send_email_digest(jobs: list[Job], recipient: str, sender: str, app_password: str) -> None:
-#     grouped = defaultdict(list)
-#     for job in jobs:
-#         grouped[job.company].append(job)
-
-#     sections = []
-#     for company, company_jobs in sorted(grouped.items()):
-#         items = "".join(
-#             f"<li><a href='{html.escape(j.url)}'><b>{html.escape(j.title)}</b></a> "
-#             f"— {html.escape(j.location)} ({html.escape(j.workplace_type)})</li>"
-#             for j in company_jobs
-#         )
-#         sections.append(f"<h3>{html.escape(company)} ({len(company_jobs)})</h3><ul>{items}</ul>")
-
-#     html_body = f"<h2>{len(jobs)} New Job Postings Today</h2>{''.join(sections)}"
-
-#     msg = MIMEMultipart("alternative")
-#     msg["Subject"] = f"Daily Job Digest: {len(jobs)} new roles"
-#     msg["From"] = sender
-#     msg["To"] = recipient
-#     msg.attach(MIMEText(html_body, "html"))
-
-#     with smtplib.SMTP_SSL("smtp.gmail.com", 465) as smtp:
-#         smtp.login(sender, app_password)
-#         smtp.send_message(msg)
-
-
-# # --- 4. ORCHESTRATOR ---
-
-# TARGETS = [
-#     ("ashby", "Replit", "replit"),
-#     ("ashby", "Linear", "linear"),
-#     ("greenhouse", "Stripe", "stripe"),
-#     ("lever", "Mistral", "mistral"),
-# ]
-
-# FETCHERS = {
-#     "ashby": fetch_ashby,
-#     "greenhouse": fetch_greenhouse,
-#     "lever": fetch_lever,
-# }
-
-# if __name__ == "__main__":
-#     all_jobs = []
-#     for ats, company, slug in TARGETS:
-#         try:
-#             all_jobs.extend(FETCHERS[ats](company, slug))
-#         except Exception as exc:
-#             print(f"[WARN] Failed {company} ({ats}): {exc}")
-
-#     filtered = [
-#         j for j in all_jobs
-#         if matches_preferences(
-#             j,
-#             title_keywords=["software", "backend", "full stack", "ai", "engineer"],
-#             location_keywords=["remote", "india", "bengaluru", "chennai"],
-#         )
-#     ]
-
-#     new_jobs = get_unseen_jobs(filtered)
-#     if new_jobs:
-#         send_email_digest(
-#             new_jobs,
-#             recipient=os.environ["ALERT_TO_EMAIL"],
-#             sender=os.environ["GMAIL_SENDER"],
-#             app_password=os.environ["GMAIL_APP_PASSWORD"],
-#         )
-
 import argparse
 import html
 import json
@@ -201,6 +7,7 @@ import smtplib
 import sqlite3
 from collections import defaultdict
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from pathlib import Path
@@ -225,6 +32,8 @@ class Job:
     location: str
     workplace_type: str
     url: str
+    posted_at: str = ""
+    age_label: str = ""
 
 
 # --- JSON PATH & TEMPLATE HELPERS ---
@@ -265,7 +74,7 @@ def get_by_path(obj: Any, path: str) -> Any:
 
 
 def build_lookups(raw_json: Any, lookup_specs: dict[str, Any]) -> dict[str, dict[str, str]]:
-    """Builds foreign-key lookup maps (e.g., Ashby teamId -> team name)."""
+    """Builds foreign-key lookup maps when an ATS normalizes entities separately."""
     lookups: dict[str, dict[str, str]] = {}
     for name, spec in lookup_specs.items():
         table: dict[str, str] = {}
@@ -299,6 +108,62 @@ def extract_field(item: dict[str, Any], spec: Any, lookups: dict[str, dict[str, 
     if isinstance(val, list):
         return ", ".join(str(v) for v in val if v)
     return str(val) if val is not None else ""
+
+
+# --- DATE PARSING & AGE CALCULATION ---
+
+def parse_age_hours(raw_date: str, now_utc: datetime) -> tuple[float | None, str]:
+    """
+    Converts ISO-8601 timestamps, epoch timestamps, or Workday relative strings
+    into (age_in_hours, human_readable_label). Returns (None, '') if unavailable.
+    """
+    if not raw_date:
+        return (None, "")
+
+    text = raw_date.strip()
+    lower = text.lower()
+
+    # 1. Workday relative strings ("Posted Today", "Posted Yesterday", "Posted 3 Days Ago")
+    if "today" in lower:
+        return (0.0, "Today")
+    if "yesterday" in lower:
+        return (24.0, "Yesterday")
+    hour_match = re.search(r"(\d+)\+?\s*hours?\s*ago", lower)
+    if hour_match:
+        hrs = float(hour_match.group(1))
+        return (hrs, f"{int(hrs)}h ago")
+    day_match = re.search(r"(\d+)\+?\s*days?\s*ago", lower)
+    if day_match:
+        days = int(day_match.group(1))
+        return (float(days * 24), f"{days}d ago")
+
+    # 2. Unix epoch timestamps (seconds or milliseconds, e.g., Lever createdAt)
+    if re.fullmatch(r"\d+(\.\d+)?", text):
+        ts = float(text)
+        if ts > 1e11:
+            ts /= 1000.0
+        dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+        age_hrs = max(0.0, (now_utc - dt).total_seconds() / 3600.0)
+        return (age_hrs, format_age_label(age_hrs))
+
+    # 3. ISO-8601 timestamps (Ashby, Greenhouse, SmartRecruiters)
+    try:
+        iso_str = text.replace("Z", "+00:00")
+        dt = datetime.fromisoformat(iso_str)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        age_hrs = max(0.0, (now_utc - dt.astimezone(timezone.utc)).total_seconds() / 3600.0)
+        return (age_hrs, format_age_label(age_hrs))
+    except ValueError:
+        return (None, text)
+
+
+def format_age_label(age_hrs: float) -> str:
+    if age_hrs < 1.0:
+        return "<1h ago"
+    if age_hrs < 48.0:
+        return f"{int(round(age_hrs))}h ago"
+    return f"{int(age_hrs // 24)}d ago"
 
 
 # --- GENERIC FETCHER ---
@@ -348,6 +213,9 @@ def fetch_target(
 
     jobs: list[Job] = []
     for item in postings:
+        if item.get("isListed") is False:
+            continue
+
         job_id = extract_field(item, fields["id"], lookups)
         if not job_id:
             continue
@@ -368,6 +236,7 @@ def fetch_target(
                 location=extract_field(item, fields.get("location"), lookups),
                 workplace_type=extract_field(item, fields.get("workplace_type"), lookups) or "Unspecified",
                 url=job_url,
+                posted_at=extract_field(item, fields.get("posted_at"), lookups),
             )
         )
     return jobs
@@ -383,11 +252,24 @@ def _has_keyword(text: str, keywords: list[str]) -> bool:
     return False
 
 
-def matches_preferences(job: Job, filters: dict[str, list[str]]) -> bool:
+def matches_preferences(
+    job: Job,
+    filters: dict[str, Any],
+    now_utc: datetime,
+    ignore_excludes: bool = False,
+) -> bool:
+    age_hrs, age_label = parse_age_hours(job.posted_at, now_utc)
+    job.age_label = age_label
+
+    max_age_hours = filters.get("max_age_hours")
+    if not ignore_excludes and max_age_hours is not None and age_hrs is not None:
+        if age_hrs > float(max_age_hours):
+            return False
+
     title_kws = filters.get("title_keywords", [])
-    exclude_title_kws = filters.get("exclude_title_keywords", [])
+    exclude_title_kws = [] if ignore_excludes else filters.get("exclude_title_keywords", [])
     loc_kws = filters.get("location_keywords", [])
-    exclude_loc_kws = filters.get("exclude_location_keywords", [])
+    exclude_loc_kws = [] if ignore_excludes else filters.get("exclude_location_keywords", [])
 
     title_l = job.title.lower()
     loc_l = f"{job.location} {job.workplace_type}".lower()
@@ -468,7 +350,8 @@ def print_digest(jobs: list[Job], loc_priority: list[str]) -> None:
         print(f"{tier_label}{company} ({len(sorted_jobs)})")
         for j in sorted_jobs:
             team_tag = f" [{j.team}]" if j.team else ""
-            print(f"  - {j.title}{team_tag} | {j.location} ({j.workplace_type})")
+            age_tag = f" • {j.age_label}" if j.age_label else ""
+            print(f"  - {j.title}{team_tag} | {j.location} ({j.workplace_type}){age_tag}")
             print(f"    {j.url}")
         print()
 
@@ -499,7 +382,8 @@ def send_email_digest(
         tier_label = f"[Tier {tier}] " if tier != 999 else ""
         items = "".join(
             f"<li><a href='{html.escape(j.url)}'><b>{html.escape(j.title)}</b></a> "
-            f"— {html.escape(j.location)} ({html.escape(j.workplace_type)})</li>"
+            f"— {html.escape(j.location)} ({html.escape(j.workplace_type)})"
+            f"{f' • <i>{html.escape(j.age_label)}</i>' if j.age_label else ''}</li>"
             for j in sorted_jobs
         )
         sections.append(
@@ -540,22 +424,27 @@ def parse_args() -> argparse.Namespace:
         help="Override location_keywords from CLI (e.g. -l chennai bengaluru remote)",
     )
     parser.add_argument(
+        "--hours",
+        type=float,
+        help="Override max_age_hours from CLI (e.g. --hours 24 or --hours 72)",
+    )
+    parser.add_argument(
         "-a", "--all", "--no-exclude",
         dest="ignore_excludes",
         action="store_true",
-        help="Bypass exclude_title_keywords and exclude_location_keywords (show all levels/roles)",
+        help="Bypass exclude lists and max_age_hours age limit (show all open roles)",
     )
     parser.add_argument(
         "--exclude-title",
         nargs="+",
         default=[],
-        help="Extra title keywords to exclude for this run (e.g. --exclude-title frontend ml)",
+        help="Extra title keywords to exclude for this run",
     )
     parser.add_argument(
         "--exclude-location",
         nargs="+",
         default=[],
-        help="Extra location keywords to exclude for this run (e.g. --exclude-location remote)",
+        help="Extra location keywords to exclude for this run",
     )
     parser.add_argument(
         "--dry-run",
@@ -572,6 +461,7 @@ def parse_args() -> argparse.Namespace:
 
 if __name__ == "__main__":
     args = parse_args()
+    now_utc = datetime.now(timezone.utc)
     config = json.loads(Path(args.config).read_text(encoding="utf-8"))
     fetchers = config["fetchers"]
     default_filters = config.get("filters", {})
@@ -594,33 +484,28 @@ if __name__ == "__main__":
         active_filters = {**default_filters, **target.get("filters", {})}
         if args.location:
             active_filters["location_keywords"] = args.location
+        if args.hours is not None:
+            active_filters["max_age_hours"] = args.hours
+        if args.exclude_title:
+            active_filters["exclude_title_keywords"] = (
+                active_filters.get("exclude_title_keywords", []) + args.exclude_title
+            )
+        if args.exclude_location:
+            active_filters["exclude_location_keywords"] = (
+                active_filters.get("exclude_location_keywords", []) + args.exclude_location
+            )
 
-        if args.ignore_excludes:
-            active_filters["exclude_title_keywords"] = []
-            active_filters["exclude_location_keywords"] = []
-        else:
-            if args.exclude_title:
-                active_filters["exclude_title_keywords"] = (
-                    active_filters.get("exclude_title_keywords", []) + args.exclude_title
-                )
-            if args.exclude_location:
-                active_filters["exclude_location_keywords"] = (
-                    active_filters.get("exclude_location_keywords", []) + args.exclude_location
-                )
-
-        matched = [j for j in jobs if matches_preferences(j, active_filters)]
+        matched = [
+            j for j in jobs
+            if matches_preferences(j, active_filters, now_utc, ignore_excludes=args.ignore_excludes)
+        ]
         unseen = get_unseen_jobs(matched, dry_run=args.dry_run)
 
         if args.debug:
-            excl_info = (
-                "OFF (--all)"
-                if args.ignore_excludes
-                else f"title={len(active_filters.get('exclude_title_keywords', []))}, "
-                     f"loc={len(active_filters.get('exclude_location_keywords', []))}"
-            )
+            age_window = "OFF (--all)" if args.ignore_excludes else f"{active_filters.get('max_age_hours', 'none')}h"
             print(
-                f"[DEBUG] [{company}] Location filter: {active_filters.get('location_keywords', [])} "
-                f"| Excludes: {excl_info} | Counts -> fetched: {len(jobs)}, matched: {len(matched)}, unseen: {len(unseen)}"
+                f"[DEBUG] [{company}] Max age: {age_window} | Counts -> "
+                f"fetched: {len(jobs)}, matched: {len(matched)}, unseen: {len(unseen)}"
             )
 
         new_matches.extend(unseen)
