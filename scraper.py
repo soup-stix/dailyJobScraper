@@ -54,8 +54,9 @@ class Job:
 class RateLimitedHttpClient:
     """Thread-safe HTTP client with per-thread keep-alive pools and per-host pacing."""
 
-    def __init__(self, per_host_interval: float = 0.25):
+    def __init__(self, per_host_interval: float = 0.25, host_overrides: dict[str, float] | None = None):
         self.per_host_interval = per_host_interval
+        self.host_overrides = host_overrides or {}
         self._local = threading.local()
         self._host_locks: dict[str, threading.Lock] = defaultdict(threading.Lock)
         self._last_request_ts: dict[str, float] = {}
@@ -73,12 +74,13 @@ class RateLimitedHttpClient:
 
     def _pace_host(self, url: str) -> None:
         host = urlparse(url).netloc.lower()
+        interval = self.host_overrides.get(host, self.per_host_interval)
         with self._guard:
             lock = self._host_locks[host]
         with lock:
             now = time.monotonic()
             last = self._last_request_ts.get(host, 0.0)
-            wait = self.per_host_interval - (now - last)
+            wait = interval - (now - last)
             if wait > 0:
                 time.sleep(wait)
             self._last_request_ts[host] = time.monotonic()
@@ -88,7 +90,10 @@ class RateLimitedHttpClient:
         return self._get_session().request(method, url, **kwargs)
 
 
-HTTP = RateLimitedHttpClient(per_host_interval=0.25)
+HTTP = RateLimitedHttpClient(
+    per_host_interval=0.25,
+    host_overrides={"generativelanguage.googleapis.com": 1.2},
+)
 
 
 # --- JSON PATH, HTML & TEMPLATE HELPERS ---
@@ -203,6 +208,14 @@ def parse_age_hours(raw_date: str, now_utc: datetime) -> tuple[float | None, str
         age_hrs = max(0.0, (now_utc - dt).total_seconds() / 3600.0)
         return (age_hrs, format_age_label(age_hrs))
 
+    # Date-only strings (e.g. Ashby GraphQL "2026-12-13") anchor to end-of-day UTC
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        dt = datetime.fromisoformat(f"{text}T23:59:59+00:00")
+        if now_utc <= dt:
+            return (0.0, "Today")
+        age_hrs = (now_utc - dt).total_seconds() / 3600.0
+        return (age_hrs, format_age_label(age_hrs))
+
     try:
         iso_str = text.replace("Z", "+00:00")
         dt = datetime.fromisoformat(iso_str)
@@ -222,7 +235,7 @@ def format_age_label(age_hrs: float) -> str:
     return f"{int(age_hrs // 24)}d ago"
 
 
-# --- ATS LIST & DETAIL FETCHERS ---
+# --- ATS LIGHTWEIGHT LIST & TARGETED DETAIL FETCHERS ---
 
 def fetch_target(
     target: dict[str, Any],
@@ -230,6 +243,7 @@ def fetch_target(
     company_order: int,
     debug: bool = False,
 ) -> list[Job]:
+    """Fetches lightweight job metadata ONLY (no descriptions downloaded here)."""
     slug = target["slug"]
     company = target["company"]
     ats = target["ats"]
@@ -272,7 +286,6 @@ def fetch_target(
         else:
             job_url = render_template(fields["url_template"], {**ctx, "id": job_id})
 
-        raw_desc = extract_field(item, fields.get("description"), lookups)
         jobs.append(
             Job(
                 uid=f"{ats}:{slug}:{job_id}",
@@ -286,7 +299,6 @@ def fetch_target(
                 workplace_type=extract_field(item, fields.get("workplace_type"), lookups) or "Unspecified",
                 url=job_url,
                 posted_at=extract_field(item, fields.get("posted_at"), lookups),
-                description=clean_html_text(raw_desc),
             )
         )
     return jobs
@@ -298,6 +310,7 @@ def enrich_job_description(
     fetcher: dict[str, Any],
     debug: bool = False,
 ) -> None:
+    """Downloads full JD ONLY for a net-new job that already passed all filters."""
     if job.description or "detail_fetcher" not in fetcher:
         return
 
@@ -308,14 +321,19 @@ def enrich_job_description(
     }
     url = render_template(detail_cfg["url_template"], ctx)
     headers = {**DEFAULT_HEADERS, **render_template(detail_cfg.get("headers", {}), ctx)}
+    method = detail_cfg.get("method", "GET").upper()
 
     try:
-        resp = HTTP.request("GET", url, headers=headers, timeout=TIMEOUT)
+        if method == "POST":
+            body = render_template(detail_cfg.get("body_template", {}), ctx)
+            resp = HTTP.request("POST", url, json=body, headers=headers, timeout=TIMEOUT)
+        else:
+            resp = HTTP.request("GET", url, headers=headers, timeout=TIMEOUT)
         resp.raise_for_status()
         raw_desc = extract_field(resp.json(), detail_cfg["description_field"], {})
         job.description = clean_html_text(raw_desc)
         if debug:
-            print(f"[DEBUG] [{job.company}] Loaded JD ({len(job.description)} chars) for '{job.title}'")
+            print(f"[DEBUG] [{job.company}] Fetched JD ({len(job.description)} chars) for '{job.title}'")
     except Exception as exc:
         if debug:
             print(f"[DEBUG] [{job.company}] Detail fetch failed for '{job.title}': {exc}")
@@ -328,12 +346,11 @@ _MODEL_LOCK = threading.Lock()
 
 def resolve_gemini_models(api_key: str, debug: bool = False) -> list[str]:
     preferred = [
-        "gemini-3.8-flash",
-        "gemini-3.6-flash",
-        "gemini-3.5-flash-lite",
-        "gemini-3-flash-preview",
         "gemini-2.5-flash",
+        "gemini-3-flash-preview",
+        "gemini-2.5-flash-lite",
         "gemini-2.0-flash",
+        "gemini-2.0-flash-lite",
     ]
     try:
         resp = HTTP.request(
@@ -350,7 +367,7 @@ def resolve_gemini_models(api_key: str, debug: bool = False) -> list[str]:
                 if (
                     "generateContent" in methods
                     and "flash" in name
-                    and not any(x in name for x in ("live", "audio", "image", "tts"))
+                    and not any(x in name for x in ("live", "audio", "image", "tts", "thinking"))
                 ):
                     available.append(name)
             if available:
@@ -374,7 +391,7 @@ def evaluate_job_with_gemini(
     candidate_models: list[str],
     debug: bool = False,
 ) -> None:
-    jd_snippet = (job.description or "No detailed job description provided.")[:12000]
+    jd_snippet = (job.description or "No detailed job description provided.")[:10000]
     prompt = f"""You are an expert technical recruiter and career coach evaluating a Software Engineer II (SWE-2) candidate's resume against a job posting.
 
 CANDIDATE RESUME:
@@ -395,28 +412,27 @@ TASKS:
 4. List up to 4 missing_skills or potential gaps mentioned in the JD.
 5. Write a tailored, authentic, high-impact cover_letter (150-190 words, 3 short paragraphs separated by blank lines) addressed to the {job.company} Hiring Team. Reference only real experience, systems, and metrics from the candidate's resume—never invent skills or projects."""
 
-    payload = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "temperature": 0.3,
-            "responseMimeType": "application/json",
-            "responseSchema": {
-                "type": "OBJECT",
-                "properties": {
-                    "match_score": {"type": "INTEGER"},
-                    "match_summary": {"type": "STRING"},
-                    "matching_skills": {"type": "ARRAY", "items": {"type": "STRING"}},
-                    "missing_skills": {"type": "ARRAY", "items": {"type": "STRING"}},
-                    "cover_letter": {"type": "STRING"},
-                },
-                "required": [
-                    "match_score",
-                    "match_summary",
-                    "matching_skills",
-                    "missing_skills",
-                    "cover_letter",
-                ],
+    base_gen_config: dict[str, Any] = {
+        "temperature": 0.3,
+        "maxOutputTokens": 1200,
+        "responseMimeType": "application/json",
+        "thinkingConfig": {"thinkingBudget": 0},
+        "responseSchema": {
+            "type": "OBJECT",
+            "properties": {
+                "match_score": {"type": "INTEGER"},
+                "match_summary": {"type": "STRING"},
+                "matching_skills": {"type": "ARRAY", "items": {"type": "STRING"}},
+                "missing_skills": {"type": "ARRAY", "items": {"type": "STRING"}},
+                "cover_letter": {"type": "STRING"},
             },
+            "required": [
+                "match_score",
+                "match_summary",
+                "matching_skills",
+                "missing_skills",
+                "cover_letter",
+            ],
         },
     }
 
@@ -424,37 +440,69 @@ TASKS:
     with _MODEL_LOCK:
         models_snapshot = list(candidate_models)
 
+    backoff_delays = [5, 15, 30]
+
     for model in models_snapshot:
         url = f"{GEMINI_BASE_URL}/models/{model}:generateContent"
+        gen_config = dict(base_gen_config)
         if debug:
             print(f"[DEBUG] [{job.company}] Scoring '{job.title}' via {model}...")
 
-        for attempt in range(2):
-            resp = HTTP.request(
-                "POST",
-                url,
-                headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
-                json=payload,
-                timeout=30,
-            )
+        for attempt in range(4):
+            payload = {
+                "contents": [{"parts": [{"text": prompt}]}],
+                "generationConfig": gen_config,
+            }
+            try:
+                resp = HTTP.request(
+                    "POST",
+                    url,
+                    headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+                    json=payload,
+                    timeout=45,
+                )
+            except requests.RequestException as exc:
+                last_error = f"Request error ({model}): {exc}"
+                if attempt < len(backoff_delays):
+                    time.sleep(backoff_delays[attempt])
+                    continue
+                break
+
             if resp.status_code == 404:
                 last_error = f"404 Not Found for model '{model}'"
                 with _MODEL_LOCK:
                     if model in candidate_models:
                         candidate_models.remove(model)
                 break
-            if resp.status_code == 429 and attempt == 0:
-                if debug:
-                    print(f"[DEBUG] [{job.company}] 429 rate limit on {model}; sleeping 6s and retrying...")
-                time.sleep(6)
+
+            if resp.status_code == 400 and "thinking" in resp.text.lower() and "thinkingConfig" in gen_config:
+                gen_config.pop("thinkingConfig", None)
                 continue
+
+            if resp.status_code in (429, 500, 502, 503, 504):
+                last_error = f"HTTP {resp.status_code} ({model}): {resp.text[:200]}"
+                if attempt < len(backoff_delays):
+                    wait_s = backoff_delays[attempt]
+                    if debug:
+                        print(f"[DEBUG] [{job.company}] HTTP {resp.status_code} on {model}; retrying in {wait_s}s...")
+                    time.sleep(wait_s)
+                    continue
+                break
+
             if not resp.ok:
                 last_error = f"HTTP {resp.status_code} ({model}): {resp.text[:300]}"
                 break
 
-            parts = resp.json()["candidates"][0]["content"]["parts"]
-            text_parts = [p["text"] for p in parts if "text" in p and not p.get("thought")]
-            parsed = json.loads(text_parts[-1])
+            try:
+                parts = resp.json()["candidates"][0]["content"]["parts"]
+                text_parts = [p["text"] for p in parts if "text" in p and not p.get("thought")]
+                parsed = json.loads(text_parts[-1])
+            except Exception as exc:
+                last_error = f"Parse error ({model}): {exc}"
+                if attempt < len(backoff_delays):
+                    time.sleep(2)
+                    continue
+                break
 
             job.match_score = max(0, min(100, int(parsed.get("match_score", 0))))
             job.match_summary = parsed.get("match_summary", "").strip()
@@ -530,9 +578,7 @@ def company_group_sort_key(
     return (first.tier, -best_score, best_loc, first.company_order)
 
 
-def get_unseen_jobs(
-    jobs: list[Job], db_path: str = "seen_jobs.db", dry_run: bool = False
-) -> list[Job]:
+def filter_unseen_jobs(jobs: list[Job], db_path: str = "seen_jobs.db") -> list[Job]:
     seen_in_run: set[str] = set()
     with sqlite3.connect(db_path) as conn:
         conn.execute(
@@ -543,16 +589,23 @@ def get_unseen_jobs(
             if job.uid in seen_in_run:
                 continue
             seen_in_run.add(job.uid)
-
-            if dry_run:
-                exists = conn.execute("SELECT 1 FROM seen WHERE uid = ?", (job.uid,)).fetchone()
-                if not exists:
-                    new_jobs.append(job)
-            else:
-                cur = conn.execute("INSERT OR IGNORE INTO seen (uid) VALUES (?)", (job.uid,))
-                if cur.rowcount == 1:
-                    new_jobs.append(job)
+            exists = conn.execute("SELECT 1 FROM seen WHERE uid = ?", (job.uid,)).fetchone()
+            if not exists:
+                new_jobs.append(job)
         return new_jobs
+
+
+def mark_jobs_seen(jobs: list[Job], db_path: str = "seen_jobs.db") -> None:
+    if not jobs:
+        return
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS seen (uid TEXT PRIMARY KEY, first_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
+        )
+        conn.executemany(
+            "INSERT OR IGNORE INTO seen (uid) VALUES (?)",
+            [(j.uid,) for j in jobs],
+        )
 
 
 # --- TERMINAL & HTML EMAIL RENDERERS ---
@@ -917,7 +970,7 @@ if __name__ == "__main__":
 
     use_ai = bool(resume_text and gemini_key and not args.skip_ai)
 
-    # 1. Fetch all career boards in parallel (with per-host Workday rate protection)
+    # 1. Fetch lightweight metadata across all boards in parallel (0 JDs downloaded)
     fetch_start = time.monotonic()
     targets = config["targets"]
     fetched_by_idx: dict[int, list[Job]] = {}
@@ -940,13 +993,13 @@ if __name__ == "__main__":
             idx, jobs = fut.result()
             fetched_by_idx[idx] = jobs
 
-    # 2. Filter & deduplicate in deterministic config order
+    # 2. Apply title, location, date & seen_jobs.db filters BEFORE downloading any JDs
     target_by_idx = dict(enumerate(targets))
-    unseen_queue: list[tuple[dict[str, Any], Job]] = []
+    total_scanned = sum(len(v) for v in fetched_by_idx.values())
+    all_matched: list[Job] = []
 
     for idx in range(len(targets)):
         target = target_by_idx[idx]
-        company = target["company"]
         jobs = fetched_by_idx.get(idx, [])
 
         active_filters = {**default_filters, **target.get("filters", {})}
@@ -967,22 +1020,22 @@ if __name__ == "__main__":
             j for j in jobs
             if matches_preferences(j, active_filters, now_utc, ignore_excludes=args.ignore_excludes)
         ]
-        unseen = get_unseen_jobs(matched, dry_run=args.dry_run)
+        all_matched.extend(matched)
 
-        if args.debug and (matched or unseen):
-            print(
-                f"[DEBUG] [{company}] Counts -> fetched: {len(jobs)}, "
-                f"matched: {len(matched)}, unseen: {len(unseen)}"
-            )
-
-        for job in unseen:
-            unseen_queue.append((target, job))
+    unseen_jobs = filter_unseen_jobs(all_matched)
+    unseen_queue: list[tuple[dict[str, Any], Job]] = [
+        (target_by_idx[j.company_order], j) for j in unseen_jobs
+    ]
 
     fetch_elapsed = time.monotonic() - fetch_start
     if args.debug:
-        print(f"[DEBUG] Board fetch & filter completed in {fetch_elapsed:.2f}s ({len(unseen_queue)} unseen matches)")
+        print(
+            f"[DEBUG] Metadata scan: {total_scanned} total roles -> {len(all_matched)} matched -> "
+            f"{len(unseen_queue)} unseen (fetching JDs for {len(unseen_queue)}/{total_scanned} roles) "
+            f"in {fetch_elapsed:.2f}s"
+        )
 
-    # 3. Enrich full JDs and run Gemini scoring concurrently for unseen matches
+    # 3. Fetch full JDs & run Gemini ONLY for unseen jobs that passed all filters
     ai_start = time.monotonic()
     if use_ai and unseen_queue:
         candidate_models = resolve_gemini_models(gemini_key, debug=args.debug)
@@ -996,10 +1049,16 @@ if __name__ == "__main__":
                 print(f"[WARN] Gemini evaluation failed for {job.company} - {job.title}: {exc}")
             return job
 
-        with ThreadPoolExecutor(max_workers=3) as ai_pool:
+        with ThreadPoolExecutor(max_workers=2) as ai_pool:
             evaluated_jobs = list(ai_pool.map(_ai_worker, unseen_queue))
     else:
         evaluated_jobs = [job for _, job in unseen_queue]
+
+    if not args.dry_run:
+        completed_for_db = [
+            j for j in evaluated_jobs if (not use_ai or j.match_score is not None)
+        ]
+        mark_jobs_seen(completed_for_db)
 
     final_matches: list[Job] = []
     for job in evaluated_jobs:

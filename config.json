@@ -193,26 +193,50 @@
     },
     "fetchers": {
         "ashby": {
-            "method": "GET",
-            "url_template": "https://api.ashbyhq.com/posting-api/job-board/{slug}",
-            "items_path": "jobs",
+            "method": "POST",
+            "url_template": "https://jobs.ashbyhq.com/api/non-user-graphql?op=ApiJobBoardWithTeams",
+            "body_template": {
+                "operationName": "ApiJobBoardWithTeams",
+                "variables": {
+                    "organizationHostedJobsPageName": "{slug}"
+                },
+                "query": "query ApiJobBoardWithTeams($organizationHostedJobsPageName: String!) { jobBoard: jobBoardWithTeams(organizationHostedJobsPageName: $organizationHostedJobsPageName) { teams { id name externalName } jobPostings { id title teamId locationName workplaceType publishedAt secondaryLocations { locationName } } } }"
+            },
+            "items_path": "data.jobBoard.jobPostings",
+            "lookups": {
+                "teams": {
+                    "items_path": "data.jobBoard.teams",
+                    "key": "id",
+                    "value": [
+                        "externalName",
+                        "name"
+                    ]
+                }
+            },
             "fields": {
-                "id": [
-                    "id",
-                    "jobUrl"
-                ],
+                "id": "id",
                 "title": "title",
-                "team": [
-                    "team",
-                    "department"
-                ],
+                "team": "@teams:teamId",
                 "location": [
-                    "location",
-                    "secondaryLocations[].location"
+                    "locationName",
+                    "secondaryLocations[].locationName"
                 ],
                 "workplace_type": "workplaceType",
                 "posted_at": "publishedAt",
-                "url_field": "jobUrl"
+                "url_template": "https://jobs.ashbyhq.com/{slug}/{id}"
+            },
+            "detail_fetcher": {
+                "method": "POST",
+                "url_template": "https://jobs.ashbyhq.com/api/non-user-graphql?op=ApiJobPosting",
+                "body_template": {
+                    "operationName": "ApiJobPosting",
+                    "variables": {
+                        "organizationHostedJobsPageName": "{slug}",
+                        "jobPostingId": "{id}"
+                    },
+                    "query": "query ApiJobPosting($organizationHostedJobsPageName: String!, $jobPostingId: String!) { jobPosting(organizationHostedJobsPageName: $organizationHostedJobsPageName, jobPostingId: $jobPostingId) { id descriptionHtml } }"
+                },
+                "description_field": "data.jobPosting.descriptionHtml"
             }
         },
         "greenhouse": {
@@ -230,6 +254,7 @@
                 "url_field": "absolute_url"
             },
             "detail_fetcher": {
+                "method": "GET",
                 "url_template": "https://boards-api.greenhouse.io/v1/boards/{slug}/jobs/{id}",
                 "description_field": "content"
             }
@@ -246,6 +271,11 @@
                 "workplace_type": "workplaceType",
                 "posted_at": "createdAt",
                 "url_field": "hostedUrl"
+            },
+            "detail_fetcher": {
+                "method": "GET",
+                "url_template": "https://api.lever.co/v0/postings/{slug}/{id}",
+                "description_field": "descriptionPlain"
             }
         },
         "smartrecruiters": {
@@ -262,6 +292,14 @@
                 ],
                 "posted_at": "releasedDate",
                 "url_template": "https://jobs.smartrecruiters.com/{slug}/{id}"
+            },
+            "detail_fetcher": {
+                "method": "GET",
+                "url_template": "https://api.smartrecruiters.com/v1/companies/{slug}/postings/{id}",
+                "description_field": [
+                    "jobAd.sections.jobDescription.text",
+                    "jobAd.sections.qualifications.text"
+                ]
             }
         },
         "workday": {
@@ -280,6 +318,11 @@
                 "location": "locationsText",
                 "posted_at": "postedOn",
                 "url_template": "https://{host}/en-US/{site}{id}"
+            },
+            "detail_fetcher": {
+                "method": "GET",
+                "url_template": "https://{host}/wday/cxs/{tenant}/{site}{id}",
+                "description_field": "jobPostingInfo.jobDescription"
             }
         }
     },
