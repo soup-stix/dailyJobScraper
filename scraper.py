@@ -27,6 +27,23 @@ DEFAULT_HEADERS = {
 }
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 
+DEFAULT_PROFILE: dict[str, Any] = {
+    "target_role": "Software Engineer",
+    "short_role_label": "Software Engineer",
+    "years_of_experience": "relevant industry experience",
+    "domain_focus": "tech stack overlap, domain relevance, and years of experience",
+    "cover_letter_words": "150-190",
+    "cover_letter_guidelines": "3 short paragraphs separated by blank lines. Reference only real experience, systems, and metrics from the candidate's resume—never invent skills or projects.",
+    "digest_title": "Daily Job Digest",
+    "email_subject_prefix": "Daily Job Digest",
+    "gemini_models": [
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-2.0-flash",
+        "gemini-2.0-flash-lite",
+    ],
+}
+
 
 @dataclass
 class Job:
@@ -348,13 +365,12 @@ def enrich_job_description(
 _MODEL_LOCK = threading.Lock()
 
 
-def resolve_gemini_models(api_key: str, debug: bool = False) -> list[str]:
-    preferred = [
-        "gemini-2.5-flash",
-        "gemini-2.5-flash-lite",
-        "gemini-2.0-flash",
-        "gemini-2.0-flash-lite",
-    ]
+def resolve_gemini_models(
+    api_key: str,
+    preferred_models: list[str],
+    debug: bool = False,
+) -> list[str]:
+    preferred = list(preferred_models) if preferred_models else list(DEFAULT_PROFILE["gemini_models"])
     try:
         resp = HTTP.request(
             "GET",
@@ -375,7 +391,7 @@ def resolve_gemini_models(api_key: str, debug: bool = False) -> list[str]:
                 return matched
     except Exception as exc:
         if debug:
-            print(f"[DEBUG] Gemini model list lookup failed ({exc}); using fallback list.")
+            print(f"[DEBUG] Gemini model list lookup failed ({exc}); using config list.")
     return preferred
 
 
@@ -384,10 +400,17 @@ def evaluate_job_with_gemini(
     resume_text: str,
     api_key: str,
     candidate_models: list[str],
+    profile: dict[str, Any],
     debug: bool = False,
 ) -> None:
+    target_role = profile.get("target_role", DEFAULT_PROFILE["target_role"])
+    yoe = profile.get("years_of_experience", DEFAULT_PROFILE["years_of_experience"])
+    domain_focus = profile.get("domain_focus", DEFAULT_PROFILE["domain_focus"])
+    cl_words = profile.get("cover_letter_words", DEFAULT_PROFILE["cover_letter_words"])
+    cl_guidelines = profile.get("cover_letter_guidelines", DEFAULT_PROFILE["cover_letter_guidelines"])
+
     jd_snippet = (job.description or "No detailed job description provided.")[:10000]
-    prompt = f"""You are an expert technical recruiter and career coach evaluating a Software Engineer II (SWE-2) candidate's resume against a job posting.
+    prompt = f"""You are an expert technical recruiter and career coach evaluating a {target_role} candidate's resume against a job posting.
 
 CANDIDATE RESUME:
 {resume_text}
@@ -401,11 +424,11 @@ Job Description:
 {jd_snippet}
 
 TASKS:
-1. Score the candidate's fit from 0 to 100 based on tech stack overlap, backend/distributed systems/cloud/AI relevance, and years of experience (~2.9 YoE).
+1. Score the candidate's fit from 0 to 100 based on {domain_focus} ({yoe}).
 2. Write a crisp 1-2 sentence match_summary explaining why they are a strong or weak fit.
 3. List up to 6 key matching_skills found in both the resume and JD.
 4. List up to 4 missing_skills or potential gaps mentioned in the JD.
-5. Write a tailored, authentic, high-impact cover_letter (150-190 words, 3 short paragraphs separated by blank lines) addressed to the {job.company} Hiring Team. Reference only real experience, systems, and metrics from the candidate's resume—never invent skills or projects."""
+5. Write a tailored, authentic, high-impact cover_letter ({cl_words} words; {cl_guidelines}) addressed to the {job.company} Hiring Team."""
 
     base_gen_config: dict[str, Any] = {
         "temperature": 0.3,
@@ -849,6 +872,7 @@ def _status_banner_html(state: PipelineState | None) -> str:
 def build_html_digest(
     jobs: list[Job],
     loc_priority: list[str],
+    profile: dict[str, Any],
     state: PipelineState | None = None,
 ) -> str:
     grouped = defaultdict(list)
@@ -860,6 +884,8 @@ def build_html_digest(
         key=lambda item: company_group_sort_key(item[1], loc_priority),
     )
 
+    digest_title = html.escape(profile.get("digest_title", DEFAULT_PROFILE["digest_title"]))
+    role_label = html.escape(profile.get("short_role_label", DEFAULT_PROFILE["short_role_label"]))
     date_str = datetime.now().strftime("%b %d, %Y")
     scored_vals = [j.match_score for j in jobs if j.match_score is not None]
     top_score_str = f"{max(scored_vals)}%" if scored_vals else "Unscored"
@@ -964,7 +990,7 @@ def build_html_digest(
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Daily SWE-2 Job Digest</title>
+<title>{digest_title}</title>
 <style>
   details > summary {{ list-style: none; cursor: pointer; }}
   details > summary::-webkit-details-marker {{ display: none; }}
@@ -985,7 +1011,7 @@ def build_html_digest(
                 Automated Career Pipeline &bull; {html.escape(date_str)}
               </div>
               <h1 style="margin:6px 0 14px 0; font-size:22px; font-weight:700; color:#ffffff; line-height:1.3;">
-                {len(jobs)} New SWE-2 Opportunities Found
+                {len(jobs)} New {role_label} Opportunities Found
               </h1>
               <table width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#1e293b; border-radius:8px;">
                 <tr>
@@ -1030,15 +1056,18 @@ def send_email_digest(
     sender: str,
     app_password: str,
     loc_priority: list[str],
+    profile: dict[str, Any],
     state: PipelineState | None = None,
 ) -> None:
     plain_body = build_plain_digest(jobs, loc_priority, state)
-    html_body = build_html_digest(jobs, loc_priority, state)
+    html_body = build_html_digest(jobs, loc_priority, profile, state)
 
     is_partial = bool(state and (state.failure_reason or state.stage_notes))
     prefix = "[Partial] " if is_partial else ""
+    subj_prefix = profile.get("email_subject_prefix", DEFAULT_PROFILE["email_subject_prefix"])
+
     msg = MIMEMultipart("alternative")
-    msg["Subject"] = f"{prefix}Daily SWE-2 Digest: {len(jobs)} new roles"
+    msg["Subject"] = f"{prefix}{subj_prefix}: {len(jobs)} new roles"
     msg["From"] = sender
     msg["To"] = recipient
     msg.attach(MIMEText(plain_body, "plain", "utf-8"))
@@ -1081,9 +1110,11 @@ if __name__ == "__main__":
     now_utc = datetime.now(timezone.utc)
     state = PipelineState()
     loc_priority: list[str] = []
+    profile: dict[str, Any] = dict(DEFAULT_PROFILE)
 
     try:
         config = json.loads(Path(args.config).read_text(encoding="utf-8"))
+        profile = {**DEFAULT_PROFILE, **config.get("profile", {})}
         fetchers = config["fetchers"]
         default_filters = config.get("filters", {})
         loc_priority = default_filters.get("location_priority", [])
@@ -1185,7 +1216,11 @@ if __name__ == "__main__":
         ]
 
         if use_ai and unseen_queue:
-            candidate_models = resolve_gemini_models(gemini_key, debug=args.debug)
+            candidate_models = resolve_gemini_models(
+                gemini_key,
+                preferred_models=profile.get("gemini_models", DEFAULT_PROFILE["gemini_models"]),
+                debug=args.debug,
+            )
             ai_errors: list[str] = []
 
             def _ai_worker(item: tuple[dict[str, Any], Job]) -> Job:
@@ -1198,7 +1233,9 @@ if __name__ == "__main__":
                     ai_errors.append(warn)
 
                 try:
-                    evaluate_job_with_gemini(job, resume_text, gemini_key, candidate_models, debug=args.debug)
+                    evaluate_job_with_gemini(
+                        job, resume_text, gemini_key, candidate_models, profile, debug=args.debug
+                    )
                 except Exception as exc:
                     warn = f"AI scoring failed for {job.company} - {job.title}: {exc}"
                     print(f"[WARN] {warn}")
@@ -1248,7 +1285,7 @@ if __name__ == "__main__":
 
         if args.save_html and deliverable_jobs:
             Path(args.save_html).write_text(
-                build_html_digest(deliverable_jobs, loc_priority, state=state),
+                build_html_digest(deliverable_jobs, loc_priority, profile, state=state),
                 encoding="utf-8",
             )
             print(f"Saved HTML preview to {args.save_html}")
@@ -1265,5 +1302,6 @@ if __name__ == "__main__":
                 sender=os.environ["GMAIL_SENDER"],
                 app_password=os.environ["GMAIL_APP_PASSWORD"],
                 loc_priority=loc_priority,
+                profile=profile,
                 state=state,
             )

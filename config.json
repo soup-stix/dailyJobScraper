@@ -1,4 +1,20 @@
 {
+    "profile": {
+        "target_role": "Software Engineer II (SWE-2)",
+        "short_role_label": "SWE-2",
+        "years_of_experience": "~2.9 YoE",
+        "domain_focus": "tech stack overlap, backend/distributed systems/cloud/AI relevance, and years of experience",
+        "cover_letter_words": "100-150",
+        "cover_letter_guidelines": "3 short paragraphs separated by blank lines. Reference only real experience, systems, and metrics from the candidate's resume—never invent skills or projects.",
+        "digest_title": "Daily SWE-2 Job Digest",
+        "email_subject_prefix": "Daily SWE-2 Digest",
+        "gemini_models": [
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
+            "gemini-2.0-flash",
+            "gemini-2.0-flash-lite"
+        ]
+    },
     "filters": {
         "max_age_hours": 24,
         "min_match_score": 60,
